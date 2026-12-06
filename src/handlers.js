@@ -40,6 +40,32 @@ function period(v) {
   if (/^\d{5}$/.test(s)) return `${Number(s.slice(0, 3)) + 1911}-${s.slice(3, 5)}`;
   throw new HttpError(400, '月份請輸入民國年月 5 碼，例 11512');
 }
+/** 登錄付款欄位檢查 */
+function payInput(b) {
+  const t = (v, n) => String(v ?? '').trim().slice(0, n);
+  const p = {
+    iclose: t(b.iclose, 20), payee_name: t(b.payee_name, 60), payee_id: t(b.payee_id, 12).toUpperCase(),
+    pay_cond: t(b.pay_cond, 1), payee_bank: t(b.payee_bank, 7), payee_account: t(b.payee_account, 20).replace(/[\s-]/g, ''),
+    check_no: t(b.check_no, 20), amount: Number(b.amount), memo: t(b.memo, 100), pay_date: null,
+  };
+  if (!p.iclose) throw new HttpError(400, '缺少賠款號碼');
+  if (!p.payee_name) throw new HttpError(400, '請輸入受款人');
+  if (!['1', '2', '3'].includes(p.pay_cond)) throw new HttpError(400, '付款方式請選 現金／開票／匯款');
+  if (!Number.isInteger(p.amount) || p.amount <= 0) throw new HttpError(400, '付款金額需為正整數');
+  if (p.pay_cond === '3') {
+    if (!/^\d{3,7}$/.test(p.payee_bank)) throw new HttpError(400, '匯款請輸入受款銀行代碼（3～7 碼數字）');
+    if (!/^\d{6,16}$/.test(p.payee_account)) throw new HttpError(400, '匯款請輸入受款帳號（6～16 碼數字）');
+  } else {
+    p.payee_bank = ''; p.payee_account = '';
+  }
+  if (p.pay_cond !== '2') p.check_no = '';
+  if (b.pay_date) {
+    p.pay_date = isoDate(b.pay_date);
+    if (!p.pay_date) throw new HttpError(400, '預定付款日格式錯誤（民國 7 碼）');
+  }
+  return p;
+}
+
 const strip = (vs) => vs.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length }));
 
 const handlers = {
@@ -78,6 +104,12 @@ const handlers = {
    * POST { op:'void', no, reason }               作廢（未過帳）
    * POST { op:'reverse', no, reason }            沖正（已過帳，開今天的沖正傳票）
    * POST { op:'close', period }                  月結
+   * ── 理賠付款 ──
+   * GET  payable[&kw]                            待付賠款（結案傳票已過帳、尚有未付金額）
+   * GET  payments&from&to[&status]               付款單（依付款日）
+   * POST { op:'payreg', iclose, payee_name, payee_id, pay_cond, payee_bank, payee_account, check_no, amount, pay_date, memo }
+   * POST { op:'paycfm', ids, pay_date, check_nos:{id:支票號碼} }   確認付款（立銀行存款支出）
+   * POST { op:'paycancel', id, reason }          取消付款（未開支出傳票者）
    */
   async acct({ method, query, body, headers }) {
     need(method, ['GET', 'POST']);
@@ -104,6 +136,21 @@ const handlers = {
           return ok(await db.reverseVoucher(String(body.no), body.reason, user.c));
         case 'close':
           return ok(await db.closePeriod(period(body.period), user.c));
+        case 'payreg':
+          return ok(await db.createPayment(payInput(body), user.c));
+        case 'paycfm': {
+          const ids = (Array.isArray(body.ids) ? body.ids : [body.id]).map(Number).filter((n) => n > 0).slice(0, 300);
+          if (!ids.length) throw new HttpError(400, '請選擇付款單');
+          const day = body.pay_date ? isoDate(body.pay_date) : null;
+          if (body.pay_date && !day) throw new HttpError(400, '付款日格式錯誤（民國 7 碼）');
+          const checkNos = {};
+          for (const [k, v] of Object.entries(body.check_nos || {})) checkNos[Number(k)] = String(v).trim().slice(0, 20);
+          return ok(await db.confirmPayments(ids, day, checkNos, user.c));
+        }
+        case 'paycancel':
+          if (!Number(body.id)) throw new HttpError(400, '缺少付款單');
+          if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入取消原因');
+          return ok(await db.cancelPayment(Number(body.id), body.reason, user.c));
         default:
           throw new HttpError(400, '不支援的動作');
       }
@@ -141,6 +188,8 @@ const handlers = {
       case 'suspense': { const [f, t] = range(query, 366); return ok(await db.listSuspense(f, t)); }
       case 'bank': { const [f, t] = range(query, 366); return ok(await db.listBankTxn(f, t)); }
       case 'claims': { const [f, t] = range(query, 366); return ok(await db.listClaims(f, t)); }
+      case 'payable': return ok(await db.listPayable(String(query.kw || '').trim().slice(0, 20)));
+      case 'payments': { const [f, t] = range(query, 366); return ok(await db.listPayments(f, t, query.status)); }
       default: throw new HttpError(400, '不支援的查詢');
     }
   },

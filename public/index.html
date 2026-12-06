@@ -18,6 +18,7 @@
 <nav class="tabs" role="tablist">
   <button role="tab" data-tab="create" class="on">傳票開立</button>
   <button role="tab" data-tab="vouchers">傳票管理</button>
+  <button role="tab" data-tab="pay">理賠付款</button>
   <button role="tab" data-tab="close">月結</button>
   <button role="tab" data-tab="trial">科目餘額表</button>
   <button role="tab" data-tab="sub">子帳</button>
@@ -32,7 +33,7 @@
       <label>至 <input id="cTo" class="d7" maxlength="7" inputmode="numeric"></label>
       <button type="button" id="btnPreview">預覽</button>
       <button type="button" id="btnCreate" class="primary">開立傳票</button>
-      <span class="hint">出單立帳、收費（收入傳票）、理賠結案；已開立的不會重開。來源月份已結帳者改用今天開立。</span>
+      <span class="hint">出單立帳、收費（收入傳票）、理賠結案、理賠付款（支出傳票）；已開立的不會重開。來源月份已結帳者改用今天開立。</span>
     </div>
     <div id="createOut"></div>
   </section>
@@ -49,6 +50,28 @@
     </div>
     <p class="hint">已開立 → 過帳後才列入科目餘額表。未過帳可「作廢」（來源放回待開立）；已過帳只能「沖正」（開一張今天的沖正傳票，來源放回待開立後重開）。</p>
     <div id="vOut"></div>
+  </section>
+
+  <!-- 理賠付款 -->
+  <section id="tab-pay" class="panel hidden">
+    <h3 class="sec">待付賠款 <small class="hint">結案立帳傳票已過帳、尚有未付金額</small></h3>
+    <div class="bar">
+      <label>關鍵字 <input id="payKw" placeholder="賠款號碼／受理號碼／保單號碼"></label>
+      <button type="button" id="btnPayable">查詢</button>
+    </div>
+    <div id="payableOut"></div>
+
+    <h3 class="sec">付款單</h3>
+    <div class="bar">
+      <label>付款日 <input id="pFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="pTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>狀態 <select id="pStatus"><option value="">全部</option><option selected>待付款</option><option>已付款</option><option>已作廢</option></select></label>
+      <button type="button" id="btnPayList">查詢</button>
+      <label>付款日 <input id="pCfmDate" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnPayCfm" class="primary">選取的確認付款</button>
+    </div>
+    <p class="hint">登錄（待付款）→ 確認付款（立銀行存款支出；開票需支票號碼）→ 到「傳票開立」開支出傳票（借 應付保險賠款／貸 銀行存款）。已開支出傳票的付款單要取消，請先作廢或沖正該傳票。</p>
+    <div id="payOut"></div>
   </section>
 
   <!-- 月結 -->

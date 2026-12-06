@@ -13,6 +13,9 @@
  *   CLAIM   理賠結案立帳（理賠帳款檔 ao_stl_close，依賠案日 dclose）  轉帳傳票
  *           借 保險賠款（依明細險類 insure_kind＝科目代碼，彙總）
  *           貸 應付保險賠款（逐案，子帳欄位放賠款號碼）
+ *   PAYMENT 理賠付款（付款單 claim_pay，已付款，依付款日 pay_date）  支出傳票
+ *           借 應付保險賠款（逐案，子帳欄位放賠款號碼）／貸 銀行存款（彙總）
+ *           同時壓付款單、銀行存款檔（支出）的傳票號碼
  *
  * 科目代碼、保單字軌對應的收入科目與營業稅率都放在資料表，可直接在 DB 修改
  */
@@ -187,6 +190,7 @@ const VTYPES = {
   ISSUE: { kind: '轉帳傳票', label: '出單立帳' },
   RECEIPT: { kind: '收入傳票', label: '收費沖銷' },
   CLAIM: { kind: '轉帳傳票', label: '理賠結案' },
+  PAYMENT: { kind: '支出傳票', label: '理賠付款' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 
@@ -206,7 +210,7 @@ function splitTax(premium, rate) {
  * issueRows：尚未開立「出單立帳」的帳款；receiptRows：尚未開立「收費沖銷」的帳款
  * 回傳 { vouchers: [{ vtype, vkind, vdate, summary, lines, ledgerIds, totalDr, totalCr }], skipped: [{ ipolicy1, vtype, reason }] }
  */
-function buildVouchers(issueRows, receiptRows, gl, claimRows = []) {
+function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows = []) {
   const skipped = [];
   const vouchers = [];
   const name = (code) => (gl.accounts.find((a) => a.code === code) || {}).name || code;
@@ -320,8 +324,32 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = []) {
     });
   }
 
-  // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案
-  const ORDER = { ISSUE: 0, RECEIPT: 1, CLAIM: 2 };
+  // 理賠付款：借 應付保險賠款（逐案）／貸 銀行存款（彙總）
+  for (const [day, rows] of byDay(paymentRows, 'pay_date')) {
+    const debits = [];
+    const ids = [];
+    const txns = [];
+    let total = 0;
+    for (const r of rows) {
+      const amt = Math.round(Number(r.amount));
+      if (!(amt > 0)) { skipped.push({ ipolicy1: r.pay_no, vtype: 'PAYMENT', reason: '付款金額為 0' }); continue; }
+      debits.push({ account_code: apCode, dr: amt, cr: 0, ipolicy1: String(r.iclose).trim(),
+        memo: `付款 ${String(r.pay_no).trim()} ${String(r.payee_name || '').trim()}`.trim() });
+      total += amt;
+      ids.push(r.id);
+      if (r.bank_txn_id) txns.push({ bank_txn_id: r.bank_txn_id });
+    }
+    if (!ids.length) continue;
+    finish({
+      vtype: 'PAYMENT', vkind: VTYPES.PAYMENT.kind, vdate: day,
+      summary: `${roc(day)} 理賠付款 ${ids.length} 筆`,
+      lines: [...debits, { account_code: gl.map.BANK, dr: 0, cr: total, ipolicy1: '', memo: '理賠付款' }],
+      ledgerIds: ids, bankTxns: txns,
+    });
+  }
+
+  // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案 → 理賠付款
+  const ORDER = { ISSUE: 0, RECEIPT: 1, CLAIM: 2, PAYMENT: 3 };
   vouchers.sort((a, b) => a.vdate.localeCompare(b.vdate) || ORDER[a.vtype] - ORDER[b.vtype]);
   return { vouchers, skipped };
 }

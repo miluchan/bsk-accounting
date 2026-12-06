@@ -87,3 +87,14 @@ table.t { width: 100%; border-collapse: collapse; background: #fff; border: 1px 
   main { padding: 0; max-width: none; }
   .t th { position: static; }
 }
+
+h3.sec { margin: 18px 0 8px; color: var(--maroon); font-size: 16px; border-left: 4px solid var(--maroon); padding-left: 8px; }
+h3.sec:first-child { margin-top: 4px; }
+h3.sec small { font-weight: 400; margin-left: 6px; }
+.form { display: grid; grid-template-columns: 110px 1fr; gap: 8px 12px; align-items: center; }
+.form label.r { text-align: right; color: #555; }
+.form input[type=text], .form input:not([type]) { width: 100%; max-width: 320px; }
+.form .radios label { margin-right: 14px; }
+.form-actions { margin-top: 14px; display: flex; justify-content: flex-end; gap: 8px; }
+.tag.待付款 { background: #fff3cd; color: #7a5b00; }
+.tag.已付款 { background: #dcefdc; color: var(--ok); }

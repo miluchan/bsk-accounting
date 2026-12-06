@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -53,6 +53,7 @@
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
+    if (b.dataset.tab === 'pay' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadPayable().catch((e) => toast(e.message, true)); loadPayments().catch((e) => toast(e.message, true)); }
   }));
 
   // ── 傳票明細表格 ──
@@ -165,6 +166,101 @@
         <div style="grid-column:1/-1"><span>摘要</span>${esc(v.summary)}</div></div>${linesTable(v.lines)}`);
     } catch (e) { toast(e.message, true); }
   }
+
+  // ═════════ 理賠付款 ═════════
+  const PCOND = { 1: '現金', 2: '開票', 3: '匯款' };
+  $('pFrom').value = roc(today.slice(0, 8) + '01'); $('pTo').value = roc(today); $('pCfmDate').value = roc(today);
+  let payable = [];
+  async function loadPayable() {
+    payable = await get('payable', { kw: $('payKw').value.trim() });
+    $('payableOut').innerHTML = payable.length ? `<div class="wrap"><table class="t"><thead><tr><th>賠款號碼</th><th>受理號碼</th><th>保單號碼</th><th>結案日</th>
+      <th class="n">賠款金額</th><th class="n">已付款</th><th class="n">待付款</th><th class="n">未付</th><th></th></tr></thead><tbody>
+      ${payable.map((r, i) => `<tr><td class="mono">${esc(r.iclose)}</td><td class="mono">${esc(r.iclaim)}</td><td class="mono">${esc(r.ipolicy1)}</td><td>${rocShow(r.dclose)}</td>
+        <td class="n money">${num(r.claim_amt)}</td><td class="n">${nz(r.paid_amt)}</td><td class="n">${nz(r.pending_amt)}</td><td class="n money"><b>${num(r.unpaid)}</b></td>
+        <td><button class="small primary payReg" data-i="${i}">登錄付款</button></td></tr>`).join('')}</tbody></table></div>` : empty('沒有待付賠款');
+  }
+  $('btnPayable').onclick = (e) => busy(e.target, loadPayable);
+  $('payKw').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btnPayable').click(); });
+  $('payableOut').addEventListener('click', (e) => {
+    if (!e.target.classList.contains('payReg')) return;
+    const r = payable[Number(e.target.dataset.i)];
+    modal(`登錄付款　${r.iclose}`, `<div class="kv"><div><span>受理號碼</span>${esc(r.iclaim)}</div><div><span>保單號碼</span>${esc(r.ipolicy1)}</div><div><span>未付金額</span><b>${num(r.unpaid)}</b></div></div>
+      <div class="form">
+        <label class="r" for="fPayee">受款人</label><input id="fPayee" maxlength="60">
+        <label class="r" for="fPid">身分證／統編</label><input id="fPid" maxlength="12" placeholder="選填">
+        <label class="r">付款方式</label><div class="radios">
+          <label><input type="radio" name="fCond" value="3" checked> 匯款</label><label><input type="radio" name="fCond" value="2"> 開票</label><label><input type="radio" name="fCond" value="1"> 現金</label></div>
+        <label class="r f3" for="fBank">受款銀行代碼</label><input class="f3" id="fBank" maxlength="7" inputmode="numeric" placeholder="例 812">
+        <label class="r f3" for="fAcct">受款帳號</label><input class="f3" id="fAcct" maxlength="20" inputmode="numeric">
+        <label class="r f2 hidden" for="fCheck">支票號碼</label><input class="f2 hidden" id="fCheck" maxlength="20" placeholder="可於確認付款時再填">
+        <label class="r" for="fAmt">付款金額</label><input id="fAmt" inputmode="numeric" value="${r.unpaid}">
+        <label class="r" for="fDate">預定付款日</label><input id="fDate" class="d7" maxlength="7" inputmode="numeric" value="${roc(today)}">
+        <label class="r" for="fMemo">備註</label><input id="fMemo" maxlength="100">
+      </div>
+      <div class="form-actions"><button type="button" id="fCancel">取消</button><button type="button" id="fSave" class="primary">登錄</button></div>`);
+    const sync = () => {
+      const c = document.querySelector('input[name=fCond]:checked').value;
+      document.querySelectorAll('.f3').forEach((x) => x.classList.toggle('hidden', c !== '3'));
+      document.querySelectorAll('.f2').forEach((x) => x.classList.toggle('hidden', c !== '2'));
+    };
+    document.querySelectorAll('input[name=fCond]').forEach((x) => x.addEventListener('change', sync));
+    $('fCancel').onclick = () => $('modal').classList.add('hidden');
+    $('fPayee').focus();
+    $('fSave').onclick = (ev) => busy(ev.target, async () => {
+      const d = await post({ op: 'payreg', iclose: r.iclose, payee_name: $('fPayee').value, payee_id: $('fPid').value,
+        pay_cond: document.querySelector('input[name=fCond]:checked').value, payee_bank: $('fBank').value, payee_account: $('fAcct').value,
+        check_no: $('fCheck').value, amount: Number(String($('fAmt').value).replace(/,/g, '')), pay_date: $('fDate').value, memo: $('fMemo').value });
+      $('modal').classList.add('hidden');
+      toast(`已登錄付款單 ${d.pay_no}（待付款）`);
+      $('pStatus').value = '待付款';
+      if (d.pay_date < roc2iso($('pFrom').value) || d.pay_date > roc2iso($('pTo').value)) { $('pFrom').value = roc(d.pay_date); $('pTo').value = roc(d.pay_date); }
+      await Promise.all([loadPayable(), loadPayments()]);
+    });
+  });
+  const roc2iso = (r) => (/^\d{7}$/.test(r) ? `${Number(r.slice(0, 3)) + 1911}-${r.slice(3, 5)}-${r.slice(5)}` : '');
+  const maskAcct = (a) => (a && a.length > 4 ? '•'.repeat(Math.min(a.length - 4, 8)) + a.slice(-4) : a || '');
+
+  let payRows = [];
+  async function loadPayments() {
+    payRows = await get('payments', { from: $('pFrom').value, to: $('pTo').value, status: $('pStatus').value });
+    if (!payRows.length) { $('payOut').innerHTML = empty('查無付款單'); return; }
+    const sum = (s) => payRows.filter((r) => r.status === s).reduce((t, r) => t + Number(r.amount), 0);
+    $('payOut').innerHTML = `<div class="summary"><div class="card"><small>待付款</small><b>${num(sum('待付款'))}</b></div>
+      <div class="card"><small>已付款</small><b>${num(sum('已付款'))}</b></div></div>
+      <div class="wrap"><table class="t"><thead><tr><th class="c"><input type="checkbox" id="pAll" aria-label="全選待付款"></th><th>付款單號</th><th>付款日</th><th>賠款號碼</th>
+      <th>受款人</th><th>付款方式</th><th class="n">金額</th><th>狀態</th><th>支出傳票</th><th></th></tr></thead><tbody>
+      ${payRows.map((r) => `<tr>
+        <td class="c">${r.status === '待付款' ? `<input type="checkbox" class="pSel" value="${r.id}">` : ''}</td>
+        <td class="mono">${esc(r.pay_no)}</td><td>${rocShow(r.pay_date)}</td><td class="mono">${esc(r.iclose)}</td>
+        <td>${esc(r.payee_name)}${r.payee_id ? `<br><small>${esc(r.payee_id.slice(0, 2))}••••${esc(r.payee_id.slice(-2))}</small>` : ''}</td>
+        <td>${esc(PCOND[r.pay_cond] || r.pay_cond)}${r.pay_cond === '3' ? `<br><small>${esc(r.payee_bank)} ${esc(maskAcct(r.payee_account))}</small>` : ''}
+          ${r.pay_cond === '2' ? (r.status === '待付款' ? `<br><input class="pChk" data-id="${r.id}" value="${esc(r.check_no)}" placeholder="支票號碼" size="11">` : `<br><small>${esc(r.check_no)}</small>`) : ''}</td>
+        <td class="n money">${num(r.amount)}</td>
+        <td>${tag(r.status)}${r.void_reason ? `<br><small>${esc(r.void_reason)}</small>` : ''}</td>
+        <td class="mono">${r.voucher_no ? `<a href="#" class="pV" data-no="${esc(r.voucher_no)}">${esc(r.voucher_no)}</a>` : (r.status === '已付款' ? '<small>待開立</small>' : '')}</td>
+        <td>${r.status !== '已作廢' && !r.voucher_no ? `<button class="small danger pCancel" data-id="${r.id}" data-no="${esc(r.pay_no)}">取消</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>`;
+    $('pAll').onchange = (e) => document.querySelectorAll('.pSel').forEach((c) => { c.checked = e.target.checked; });
+  }
+  $('btnPayList').onclick = (e) => busy(e.target, loadPayments);
+  $('btnPayCfm').onclick = (e) => busy(e.target, async () => {
+    const ids = [...document.querySelectorAll('.pSel:checked')].map((c) => Number(c.value));
+    if (!ids.length) return toast('請勾選要付款的付款單', true);
+    const check_nos = {};
+    document.querySelectorAll('.pChk').forEach((x) => { if (x.value.trim()) check_nos[x.dataset.id] = x.value.trim(); });
+    if (!confirm(`確認付款 ${ids.length} 筆，付款日 ${$('pCfmDate').value}？\n會立銀行存款支出，之後到「傳票開立」開支出傳票。`)) return;
+    const r = await post({ op: 'paycfm', ids, pay_date: $('pCfmDate').value, check_nos });
+    toast(`已付款 ${r.paid.length} 筆${r.skipped.length ? `，略過 ${r.skipped.length} 筆（${r.skipped.map((s) => `${s.pay_no} ${s.reason}`).join('；')}）` : ''}`, r.skipped.length > 0);
+    await Promise.all([loadPayments(), loadPayable()]);
+  });
+  $('payOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.classList.contains('pV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (!t.classList.contains('pCancel')) return;
+    const reason = prompt(`取消付款單 ${t.dataset.no}\n已付款者會刪除銀行存款支出。請輸入取消原因：`);
+    if (!reason || !reason.trim()) return;
+    busy(t, async () => { await post({ op: 'paycancel', id: Number(t.dataset.id), reason }); toast(`${t.dataset.no} 已取消`); await Promise.all([loadPayments(), loadPayable()]); });
+  });
 
   // ═════════ 月結 ═════════
   $('pMonth').value = rocP(today.slice(0, 7));
