@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>藍天產險 財會作業</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">藍天產險　財會作業</div>
+  <div class="who"><span id="who">登入中…</span>
+    <button type="button" id="btnMenu" class="ghost">返回選單</button>
+    <button type="button" id="btnLogout" class="ghost">登出</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button role="tab" data-tab="create" class="on">傳票開立</button>
+  <button role="tab" data-tab="vouchers">傳票管理</button>
+  <button role="tab" data-tab="close">月結</button>
+  <button role="tab" data-tab="trial">科目餘額表</button>
+  <button role="tab" data-tab="sub">子帳</button>
+  <button role="tab" data-tab="query">帳務查詢</button>
+</nav>
+
+<main>
+  <!-- 傳票開立 -->
+  <section id="tab-create" class="panel">
+    <div class="bar">
+      <label>日期 <input id="cFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="cTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnPreview">預覽</button>
+      <button type="button" id="btnCreate" class="primary">開立傳票</button>
+      <span class="hint">出單立帳、收費（收入傳票）、理賠結案；已開立的不會重開。來源月份已結帳者改用今天開立。</span>
+    </div>
+    <div id="createOut"></div>
+  </section>
+
+  <!-- 傳票管理 -->
+  <section id="tab-vouchers" class="panel hidden">
+    <div class="bar">
+      <label>日期 <input id="vFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="vTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>狀態 <select id="vStatus"><option value="">全部</option><option>已開立</option><option>已過帳</option><option>已沖正</option><option>已作廢</option></select></label>
+      <button type="button" id="btnVList">查詢</button>
+      <button type="button" id="btnPostSel" class="primary">選取的過帳</button>
+      <button type="button" id="btnPostAll">區間內全部過帳</button>
+    </div>
+    <p class="hint">已開立 → 過帳後才列入科目餘額表。未過帳可「作廢」（來源放回待開立）；已過帳只能「沖正」（開一張今天的沖正傳票，來源放回待開立後重開）。</p>
+    <div id="vOut"></div>
+  </section>
+
+  <!-- 月結 -->
+  <section id="tab-close" class="panel hidden">
+    <div class="bar">
+      <label>月份 <input id="pMonth" class="d5" maxlength="5" inputmode="numeric" placeholder="11512"></label>
+      <button type="button" id="btnClose" class="primary">月結</button>
+      <span class="hint">條件：該月傳票全部過帳、沒有待開立帳款、前面月份已結帳、借貸平衡。結帳後不可解鎖，更正一律開下月沖正傳票。</span>
+    </div>
+    <div id="pOut"></div>
+  </section>
+
+  <!-- 科目餘額表 -->
+  <section id="tab-trial" class="panel hidden">
+    <div class="bar">
+      <label>月份 <input id="tMonth" class="d5" maxlength="5" inputmode="numeric"></label>
+      <label class="chk"><input type="checkbox" id="tUnposted"> 含未過帳（試算）</label>
+      <button type="button" id="btnTrial" class="primary">查詢</button>
+      <button type="button" id="btnTrialCsv">匯出 CSV</button>
+      <button type="button" id="btnPrint">列印</button>
+    </div>
+    <div id="tOut"></div>
+  </section>
+
+  <!-- 子帳 -->
+  <section id="tab-sub" class="panel hidden">
+    <div class="bar">
+      <label>子帳 <select id="sKind"><option value="AR">應收保費（依保單）</option><option value="AP">應付保險賠款（依賠款）</option></select></label>
+      <label>截至 <input id="sAsof" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnSub" class="primary">查詢</button>
+      <button type="button" id="btnSubCsv">匯出 CSV</button>
+    </div>
+    <div id="sOut"></div>
+  </section>
+
+  <!-- 帳務查詢 -->
+  <section id="tab-query" class="panel hidden">
+    <div class="bar">
+      <label>資料 <select id="qKind">
+        <option value="ledger">帳款檔</option><option value="suspense">暫收保費</option>
+        <option value="bank">銀行存款明細</option><option value="claims">理賠帳款</option></select></label>
+      <label class="q-ledger">關鍵字 <input id="qKw" placeholder="保單號碼／被保險人"></label>
+      <label class="q-ledger">收費 <select id="qRcv"><option value="">全部</option><option value="N">未收</option><option value="P">已收</option></select></label>
+      <label class="q-range hidden">日期 <input id="qFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label class="q-range hidden">至 <input id="qTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnQuery" class="primary">查詢</button>
+    </div>
+    <div id="qOut"></div>
+  </section>
+</main>
+
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+  <div class="box">
+    <div class="mhead"><span id="mTitle"></span><button type="button" class="x" id="mClose" aria-label="關閉">✕</button></div>
+    <div id="mBody" class="mbody"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden" role="status"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
