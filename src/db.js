@@ -1031,7 +1031,7 @@ async function listStatements(from, to, agentType, status) {
   return (await q(
     `SELECT * FROM comm_stmt WHERE (created_at AT TIME ZONE 'Asia/Taipei')::date BETWEEN $1 AND $2
         AND ($3 = '' OR agent_type = $3) AND ($4 = '' OR status = $4) ORDER BY id DESC LIMIT 500`,
-    [from, to, agentType || '', status || ''])).map(trimRow);
+    [from, to, agentType || '', status || ''])).map((r) => ({ ...trimRow(r), id: Number(r.id) })); // BIGINT 在 pg 回傳字串
 }
 
 /** 對帳單內容（列印用）：表頭＋佣金帳款明細＋受款人資料 */

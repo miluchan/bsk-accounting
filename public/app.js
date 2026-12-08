@@ -549,7 +549,7 @@
       return;
     }
     if (t.classList.contains('slCfm')) {
-      const r = stRows.find((x) => x.id === id);
+      const r = stRows.find((x) => Number(x.id) === id);
       let bank = { bank: r.payee_bank, acct: r.payee_account };
       modal(`確認對帳單 ${r.stmt_no}`, `<div class="kv"><div><span>受款人</span>${esc(r.payee_code)} ${esc(r.payee_name)}</div><div><span>佣金合計</span><b>${num(r.commit_amt)}</b></div></div>
         <div class="form">
