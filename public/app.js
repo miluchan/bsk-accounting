@@ -9,7 +9,7 @@
 
   // ── 日期：畫面一律民國年 ──
   const taipei = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-  const roc = (iso) => { if (!iso) return ''; const [y, m, d] = String(iso).slice(0, 10).split('-'); return `${Number(y) - 1911}${m}${d || ''}`; };
+  const roc = (iso) => { if (!iso) return ''; const [y, m, d] = String(iso).slice(0, 10).split('-'); return `${String(Number(y) - 1911).padStart(3, '0')}${m}${d || ''}`; };
   const rocP = (p) => roc(`${p}-01`).slice(0, 5); // YYYY-MM → 11512
   const rocShow = (iso) => { const r = roc(iso); return r.length === 7 ? `${r.slice(0, 3)}/${r.slice(3, 5)}/${r.slice(5)}` : r; };
   const today = taipei();
@@ -43,7 +43,11 @@
     const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'text/csv' })), download: name });
     a.click(); URL.revokeObjectURL(a.href);
   }
-  function modal(title, html) { $('mTitle').textContent = title; $('mBody').innerHTML = html; $('modal').classList.remove('hidden'); }
+  function modal(title, html, wide) {
+    $('mTitle').textContent = title; $('mBody').innerHTML = html;
+    document.querySelector('#modal .box').classList.toggle('wide', Boolean(wide));
+    $('modal').classList.remove('hidden');
+  }
   $('mClose').onclick = () => $('modal').classList.add('hidden');
   $('modal').addEventListener('click', (e) => { if (e.target.id === 'modal') $('modal').classList.add('hidden'); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('modal').classList.add('hidden'); });
@@ -53,6 +57,7 @@
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
+    if (b.dataset.tab === 'comm' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRates().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'pay' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadPayable().catch((e) => toast(e.message, true)); loadPayments().catch((e) => toast(e.message, true)); }
   }));
 
@@ -261,6 +266,157 @@
     if (!reason || !reason.trim()) return;
     busy(t, async () => { await post({ op: 'paycancel', id: Number(t.dataset.id), reason }); toast(`${t.dataset.no} 已取消`); await Promise.all([loadPayments(), loadPayable()]); });
   });
+
+  // ═════════ 佣金 ═════════
+  const AGENT = { E: '公司業代', B: '保經' };
+  const CSTAT = { N: '未收費', R: '已收費', S: '已彙計', P: '已支付' };
+  let rateData = null;
+  const pctText = (r) => (r.calc === 'F' ? `定額 ${num(r.fixed_amt)}` : `${+(r.rate * 100).toFixed(2)}%`);
+  async function loadRates() {
+    rateData = await get('rates');
+    const d = rateData;
+    $('rateCur').textContent = d.current ? `今天適用：${d.current}` : '目前沒有適用的版本';
+    $('rateOut').innerHTML = `<div class="wrap"><table class="t"><thead><tr><th>版本</th><th>生效日</th><th>狀態</th><th>內容摘要</th><th>說明</th><th>建立／生效</th><th></th></tr></thead><tbody>
+      ${d.versions.map((v) => {
+        const gen = (a) => v.rates.filter((r) => r.agent_type === a && !r.ibroker).map((r) => `${esc(r.prefix)} ${pctText(r)}`).join('、');
+        const special = v.rates.filter((r) => r.ibroker).length;
+        return `<tr><td class="mono"><b>${esc(v.ver_no)}</b>${v.ver_no === d.current ? ' <span class="tag current">適用中</span>' : ''}</td>
+          <td>${rocShow(v.eff_date)}</td><td>${tag(v.status)}</td>
+          <td><small>公司業代：${gen('E') || '－'}<br>保經：${gen('B') || '－'}${special ? `<br>個別保經 ${special} 筆` : ''}</small></td>
+          <td><small>${esc(v.note)}</small></td>
+          <td><small>${esc(v.created_by)}${v.activated_by ? ` ／ ${esc(v.activated_by)}` : ''}</small></td>
+          <td style="white-space:nowrap">
+            <button class="small rOpen" data-id="${v.ver_id}">${v.status === '草稿' ? '編輯' : '檢視'}</button>
+            <button class="small rCopy" data-id="${v.ver_id}">複製為新版本</button>
+            ${v.status === '草稿' ? `<button class="small primary rOn" data-id="${v.ver_id}">生效</button> <button class="small danger rDel" data-id="${v.ver_id}">刪除</button>` : ''}
+            ${v.status === '生效' && v.eff_date > d.today ? `<button class="small danger rOff" data-id="${v.ver_id}">停用</button>` : ''}
+          </td></tr>`;
+      }).join('')}</tbody></table></div>`;
+  }
+  $('btnRates').onclick = (e) => busy(e.target, loadRates);
+  async function newVersion(copyFrom) {
+    const eff = prompt(`${copyFrom ? '複製為新版本' : '新增空白版本'}\n請輸入生效日（民國 7 碼，不可早於今天）：`, roc(today));
+    if (!eff) return;
+    const note = prompt('版本說明（例：保經 BK0001 任意險調為 30%）：', '') || '';
+    const v = await post({ op: 'ratenew', copy_from: copyFrom || null, eff_date: eff.trim(), note });
+    toast(`已建立 ${v.ver_no}（草稿），請編輯後按「生效」`);
+    await loadRates();
+    openRateEditor(v.ver_id);
+  }
+  $('btnRateNew').onclick = (e) => busy(e.target, () => newVersion(null));
+
+  function rateRowHtml(r, edit, d) {
+    const pfOpts = d.prefixes.map((p) => `<option value="${esc(p.prefix)}"${p.prefix === r.prefix ? ' selected' : ''}>${esc(p.prefix)} ${esc(p.label)}</option>`).join('');
+    if (!edit) {
+      const pf = d.prefixes.find((p) => p.prefix === r.prefix);
+      return `<tr><td>${AGENT[r.agent_type]}</td><td class="mono">${r.agent_type === 'B' ? esc(r.ibroker || '（全部）') : ''}</td>
+        <td>${esc(r.prefix)} ${esc(pf ? pf.label : '')}</td><td>${r.calc === 'F' ? '定額' : '比率'}</td><td class="n">${r.calc === 'R' ? `${+(r.rate * 100).toFixed(2)}%` : ''}</td><td class="n">${r.calc === 'F' ? num(r.fixed_amt) : ''}</td></tr>`;
+    }
+    return `<tr class="rr"><td><select class="rA"><option value="E"${r.agent_type === 'E' ? ' selected' : ''}>公司業代</option><option value="B"${r.agent_type === 'B' ? ' selected' : ''}>保經</option></select></td>
+      <td><input class="rB bk mono" list="bkList" value="${esc(r.ibroker || '')}" placeholder="（全部）" maxlength="10"${r.agent_type === 'E' ? ' disabled' : ''}></td>
+      <td><select class="rP">${pfOpts}</select></td>
+      <td><select class="rC"><option value="R"${r.calc === 'R' ? ' selected' : ''}>比率</option><option value="F"${r.calc === 'F' ? ' selected' : ''}>定額</option></select></td>
+      <td class="n"><input class="rR pct" inputmode="decimal" value="${r.calc === 'R' ? +(Number(r.rate || 0) * 100).toFixed(2) : ''}"${r.calc === 'F' ? ' disabled' : ''}> %</td>
+      <td class="n"><input class="rF amt" inputmode="numeric" value="${r.calc === 'F' ? Number(r.fixed_amt || 0) : ''}"${r.calc === 'R' ? ' disabled' : ''}></td>
+      <td><button type="button" class="small danger rRm" aria-label="刪除這一列">✕</button></td></tr>`;
+  }
+  function openRateEditor(verId) {
+    const d = rateData;
+    const v = d.versions.find((x) => x.ver_id === verId);
+    if (!v) return;
+    const edit = v.status === '草稿';
+    const rows = [...v.rates].sort((a, b) => (a.agent_type === b.agent_type ? (a.ibroker || '').localeCompare(b.ibroker || '') || a.prefix.localeCompare(b.prefix) : a.agent_type === 'E' ? -1 : 1));
+    modal(`佣金率 ${v.ver_no}（${v.status}）`, `
+      <div class="bar">${edit
+        ? `<label>生效日 <input id="reEff" class="d7" maxlength="7" inputmode="numeric" value="${roc(v.eff_date)}"></label><label>說明 <input id="reNote" maxlength="100" size="40" value="${esc(v.note)}"></label>`
+        : `<span>生效日 <b>${rocShow(v.eff_date)}</b></span><span>${esc(v.note)}</span>`}</div>
+      <datalist id="bkList">${d.brokers.map((b) => `<option value="${esc(b)}">`).join('')}</datalist>
+      <div class="wrap"><table class="t grid"><thead><tr><th>身分別</th><th>保經代號</th><th>險種</th><th>計算方式</th><th class="n">佣金率</th><th class="n">定額（每張）</th>${edit ? '<th></th>' : ''}</tr></thead>
+        <tbody id="reBody">${rows.map((r) => rateRowHtml(r, edit, d)).join('')}</tbody></table></div>
+      ${edit ? `<div class="form-actions" style="justify-content:space-between">
+        <span><button type="button" id="reAdd">＋ 新增一列</button> <button type="button" id="reAddAll">補齊預設列</button></span>
+        <span><button type="button" id="reSave">儲存草稿</button> <button type="button" id="reOn" class="primary">儲存並生效</button></span></div>
+        <p class="hint">公司業代、保經（全部）兩種身分 × 每個險種都要有一列才能生效；個別保經代號的設定優先於「全部」。</p>` : ''}`, true);
+    if (!edit) return;
+    const body = $('reBody');
+    body.addEventListener('change', (e) => {
+      const tr = e.target.closest('tr');
+      if (e.target.classList.contains('rA')) { const b = tr.querySelector('.rB'); b.disabled = e.target.value === 'E'; if (b.disabled) b.value = ''; }
+      if (e.target.classList.contains('rC')) { tr.querySelector('.rR').disabled = e.target.value === 'F'; tr.querySelector('.rF').disabled = e.target.value === 'R'; }
+    });
+    body.addEventListener('click', (e) => { if (e.target.classList.contains('rRm')) e.target.closest('tr').remove(); });
+    $('reAdd').onclick = () => body.insertAdjacentHTML('beforeend', rateRowHtml({ agent_type: 'B', ibroker: '', prefix: d.prefixes[0].prefix, calc: 'R', rate: 0 }, true, d));
+    $('reAddAll').onclick = () => {
+      const have = new Set([...body.querySelectorAll('tr.rr')].map((tr) => `${tr.querySelector('.rA').value}|${tr.querySelector('.rB').value.trim()}|${tr.querySelector('.rP').value}`));
+      let n = 0;
+      for (const a of ['E', 'B']) for (const p of d.prefixes) {
+        if (have.has(`${a}||${p.prefix}`)) continue;
+        body.insertAdjacentHTML('beforeend', rateRowHtml({ agent_type: a, ibroker: '', prefix: p.prefix, calc: p.prefix === 'CC' ? 'F' : 'R', rate: 0, fixed_amt: 0 }, true, d));
+        n += 1;
+      }
+      toast(n ? `已補 ${n} 列，請填佣金率` : '預設列都已齊全');
+    };
+    const collect = () => [...body.querySelectorAll('tr.rr')].map((tr) => ({
+      agent_type: tr.querySelector('.rA').value, ibroker: tr.querySelector('.rB').value.trim(), prefix: tr.querySelector('.rP').value,
+      calc: tr.querySelector('.rC').value, rate_pct: Number(tr.querySelector('.rR').value || 0), fixed_amt: Number(tr.querySelector('.rF').value || 0) }));
+    const save = () => post({ op: 'ratesave', ver_id: verId, eff_date: $('reEff').value.trim(), note: $('reNote').value, rows: collect() });
+    $('reSave').onclick = (e) => busy(e.target, async () => { await save(); toast(`${v.ver_no} 已儲存`); await loadRates(); });
+    $('reOn').onclick = (e) => busy(e.target, async () => {
+      if (!confirm(`儲存並讓 ${v.ver_no} 自 ${$('reEff').value} 起生效？生效後不能修改。`)) return;
+      await save();
+      await post({ op: 'rateon', ver_id: verId });
+      $('modal').classList.add('hidden');
+      toast(`${v.ver_no} 已生效`);
+      await loadRates();
+    });
+  }
+  $('rateOut').addEventListener('click', (e) => {
+    const t = e.target;
+    const id = Number(t.dataset.id);
+    if (t.classList.contains('rOpen')) return openRateEditor(id);
+    if (t.classList.contains('rCopy')) return busy(t, () => newVersion(id));
+    if (t.classList.contains('rOn')) {
+      const v = rateData.versions.find((x) => x.ver_id === id);
+      if (!confirm(`讓 ${v.ver_no} 自 ${rocShow(v.eff_date)} 起生效？生效後不能修改。`)) return;
+      return busy(t, async () => { await post({ op: 'rateon', ver_id: id }); toast(`${v.ver_no} 已生效`); await loadRates(); });
+    }
+    if (t.classList.contains('rOff')) {
+      if (!confirm('停用這個尚未開始適用的版本？')) return;
+      return busy(t, async () => { await post({ op: 'rateoff', ver_id: id }); toast('已停用'); await loadRates(); });
+    }
+    if (t.classList.contains('rDel')) {
+      if (!confirm('刪除這個草稿版本？')) return;
+      return busy(t, async () => { await post({ op: 'ratedel', ver_id: id }); toast('已刪除'); await loadRates(); });
+    }
+  });
+
+  $('cmFrom').value = roc(monthStart); $('cmTo').value = roc(today);
+  let cmData = null;
+  $('btnCommits').onclick = (e) => busy(e.target, async () => {
+    cmData = await get('commits', { from: $('cmFrom').value, to: $('cmTo').value, agent: $('cmAgent').value, fstatus: $('cmStatus').value, kw: $('cmKw').value.trim() });
+    const d = cmData;
+    const head = `<div class="summary">
+      <div class="card"><small>佣金合計（${d.totals.count} 筆）</small><b>${num(d.totals.commit)}</b></div>
+      <div class="card"><small>公司業代／保經</small><b>${num(d.totals.E)}／${num(d.totals.B)}</b></div>
+      <div class="card"><small>未收費（不可付）</small><b>${num(d.totals.N)}</b></div>
+      <div class="card"><small>已收費（可付）</small><b>${num(d.totals.R)}</b></div></div>`;
+    if (!d.rows.length) { $('cmOut').innerHTML = head + empty('查無佣金帳款'); return; }
+    $('cmOut').innerHTML = head + `<p class="hint">最多顯示 500 筆。計佣保費＝未稅保費。</p><div class="wrap"><table class="t"><thead><tr><th>保單號碼</th><th>出單日</th><th>被保險人</th><th>身分別</th><th>業代</th><th>保經</th>
+      <th class="n">保費</th><th class="n">計佣保費</th><th>險類（佣金科目）</th><th class="n">佣金率</th><th class="n">佣金</th><th>收支</th><th>收費日</th><th>版本</th></tr></thead><tbody>
+      ${d.rows.map((r) => `<tr><td class="mono">${esc(r.ipolicy1)}</td><td>${rocShow(r.dplyend)}</td><td>${esc(r.nassured || '')}</td><td>${AGENT[r.agent_type] || ''}</td>
+        <td class="mono">${esc(r.iofficer)}</td><td class="mono">${esc(r.ibroker)}</td><td class="n">${num(r.mprem_nt)}</td><td class="n">${num(Math.round(r.mpremium))}</td>
+        <td>${r.details.map((x) => `${esc(x.insure_kind)} ${esc(x.name || '')}`).join('<br>')}</td>
+        <td class="n">${r.details.map((x) => (x.calc === 'F' ? '定額' : `${+(Number(x.pcommit) * 100).toFixed(2)}%`)).join('<br>')}</td>
+        <td class="n money"><b>${num(r.mcommit_nt)}</b></td><td>${tag(CSTAT[r.fstatus] || r.fstatus)}</td><td>${rocShow(r.drcv)}</td><td class="mono">${esc(r.ver_no)}</td></tr>`).join('')}
+      </tbody></table></div>`;
+  });
+  $('btnCommitsCsv').onclick = () => {
+    if (!cmData) return toast('請先查詢', true);
+    csv(`佣金帳款_${$('cmFrom').value}_${$('cmTo').value}.csv`, [['保單號碼', '出單日', '被保險人', '身分別', '業代', '保經', '保費', '計佣保費', '險類', '計算方式', '佣金率', '佣金', '收支', '收費單號', '收費日', '版本'],
+      ...cmData.rows.map((r) => { const x = r.details[0] || {};
+        return [r.ipolicy1, roc(r.dplyend), r.nassured, AGENT[r.agent_type], r.iofficer, r.ibroker, r.mprem_nt, r.mpremium, x.insure_kind, x.calc === 'F' ? '定額' : '比率',
+          x.calc === 'F' ? '' : `${+(Number(x.pcommit) * 100).toFixed(2)}%`, r.mcommit_nt, CSTAT[r.fstatus], r.ircv, roc(r.drcv || ''), r.ver_no]; })]);
+  };
 
   // ═════════ 月結 ═════════
   $('pMonth').value = rocP(today.slice(0, 7));

@@ -606,10 +606,154 @@ async function listPayments(from, to, status) {
   return rows.map(trimRow);
 }
 
+// ═════════ 佣金：佣金率版本控管、佣金帳款查詢（佣金帳款檔由住火系統出單時寫入） ═════════
+
+const COMM_STATUS = { N: '未收費', R: '已收費', S: '已彙計', P: '已支付' };
+
+async function commReady() {
+  const [r] = await q("SELECT to_regclass('public.comm_rate_ver') IS NOT NULL AND to_regclass('public.ao_commit') IS NOT NULL AS ok");
+  if (!r.ok) throw new DbError(409, '佣金資料表尚未建立：請先部署住火系統新版並執行住火系統 /api/init');
+}
+
+/** 佣金率版本＋內容；險種清單；保經代號清單（帳款檔出現過的） */
+async function listRateVers() {
+  await commReady();
+  const vers = (await q('SELECT * FROM comm_rate_ver ORDER BY eff_date DESC, ver_id DESC')).map(trimRow);
+  const rates = (await q('SELECT * FROM comm_rate ORDER BY agent_type DESC, ibroker, prefix')).map(trimRow);
+  for (const v of vers) v.rates = rates.filter((r) => r.ver_id === v.ver_id).map((r) => ({ ...r, rate: Number(r.rate), fixed_amt: Number(r.fixed_amt) }));
+  const prefixes = (await q('SELECT prefix, label, commit_code FROM gl_premium_map ORDER BY prefix')).map(trimRow);
+  const brokers = (await q(`SELECT DISTINCT rtrim(ibroker) AS code FROM ao_plyedr_prem WHERE rtrim(ibroker) <> '' ORDER BY 1 LIMIT 200`)).map((r) => r.code);
+  // 目前適用：已生效、生效日 ≦ 今天的最新版本
+  const today = taipeiToday();
+  const current = vers.find((v) => v.status === '生效' && v.eff_date <= today);
+  return { versions: vers, prefixes, brokers, current: current ? current.ver_no : null, today };
+}
+
+/** 複製成新版本（草稿） */
+async function createRateVer(copyFrom, effDate, note, user) {
+  await commReady();
+  return tx(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('comm_rate_ver'))");
+    const { rows: [n] } = await client.query("SELECT COALESCE(max(substr(ver_no, 2)::int), 0) + 1 AS n FROM comm_rate_ver WHERE ver_no ~ '^V[0-9]+$'");
+    const verNo = `V${String(n.n).padStart(3, '0')}`;
+    const { rows: [v] } = await client.query(
+      `INSERT INTO comm_rate_ver (ver_no, eff_date, status, note, created_by) VALUES ($1, $2, '草稿', $3, $4) RETURNING *`,
+      [verNo, effDate, note || '', user || '']);
+    if (copyFrom) {
+      await client.query(
+        `INSERT INTO comm_rate (ver_id, agent_type, ibroker, prefix, calc, rate, fixed_amt)
+         SELECT $1, agent_type, ibroker, prefix, calc, rate, fixed_amt FROM comm_rate WHERE ver_id = $2`, [v.ver_id, copyFrom]);
+    }
+    return trimRow(v);
+  });
+}
+
+async function lockVer(client, verId) {
+  const { rows: [v] } = await client.query('SELECT * FROM comm_rate_ver WHERE ver_id = $1 FOR UPDATE', [verId]);
+  if (!v) throw new DbError(404, '查無此版本');
+  return v;
+}
+
+/** 儲存草稿（生效日、說明、整份佣金率） */
+async function saveRateVer(verId, { effDate, note, rows }) {
+  await commReady();
+  return tx(async (client) => {
+    const v = await lockVer(client, verId);
+    if (v.status !== '草稿') throw new DbError(409, `版本 ${v.ver_no.trim()} 狀態為「${v.status.trim()}」，不能修改；要調整請複製成新版本`);
+    const { rows: pf } = await client.query('SELECT prefix FROM gl_premium_map');
+    const okPrefix = new Set(pf.map((r) => r.prefix.trim()));
+    const seen = new Set();
+    for (const r of rows) {
+      if (!okPrefix.has(r.prefix)) throw new DbError(400, `險種 ${r.prefix} 不存在`);
+      const k = `${r.agent_type}|${r.ibroker}|${r.prefix}`;
+      if (seen.has(k)) throw new DbError(400, `重複設定：${r.agent_type === 'B' ? `保經 ${r.ibroker || '全部'}` : '公司業代'}／${r.prefix}`);
+      seen.add(k);
+    }
+    await client.query('UPDATE comm_rate_ver SET eff_date = $2, note = $3 WHERE ver_id = $1', [verId, effDate || v.eff_date, note ?? v.note]);
+    await client.query('DELETE FROM comm_rate WHERE ver_id = $1', [verId]);
+    for (const r of rows) {
+      await client.query(
+        `INSERT INTO comm_rate (ver_id, agent_type, ibroker, prefix, calc, rate, fixed_amt) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [verId, r.agent_type, r.ibroker, r.prefix, r.calc, r.calc === 'R' ? r.rate : 0, r.calc === 'F' ? r.fixed_amt : 0]);
+    }
+    return { ok: true, ver_no: v.ver_no.trim(), count: rows.length };
+  });
+}
+
+/**
+ * 生效：只限草稿；生效日不可早於今天（不回溯，已出單的佣金不會變）；
+ * 公司業代、保經（全部）兩種身分 × 每個險種都要有設定
+ */
+async function activateRateVer(verId, user) {
+  await commReady();
+  return tx(async (client) => {
+    const v = await lockVer(client, verId);
+    if (v.status !== '草稿') throw new DbError(409, `版本狀態為「${v.status.trim()}」`);
+    const { rows: miss } = await client.query(
+      `SELECT a.agent_type, m.prefix FROM (VALUES ('E'), ('B')) a(agent_type) CROSS JOIN gl_premium_map m
+        WHERE NOT EXISTS (SELECT 1 FROM comm_rate r WHERE r.ver_id = $1 AND r.agent_type = a.agent_type AND r.ibroker = '' AND r.prefix = m.prefix)
+        ORDER BY 1 DESC, 2`, [verId]);
+    if (miss.length) {
+      throw new DbError(409, `還缺佣金率設定：${miss.map((x) => `${x.agent_type === 'B' ? '保經（全部）' : '公司業代'}／${x.prefix.trim()}`).join('、')}`);
+    }
+    if (v.eff_date < taipeiToday()) throw new DbError(409, '生效日不可早於今天（不回溯）；請先修改生效日');
+    await client.query(`UPDATE comm_rate_ver SET status = '生效', activated_by = $2, activated_at = now() WHERE ver_id = $1`, [verId, user || '']);
+    return { ok: true, ver_no: v.ver_no.trim(), eff_date: v.eff_date };
+  });
+}
+
+/** 停用：只限已生效、生效日在今天之後（還沒套用到任何保單） */
+async function deactivateRateVer(verId) {
+  await commReady();
+  return tx(async (client) => {
+    const v = await lockVer(client, verId);
+    if (v.status !== '生效') throw new DbError(409, `版本狀態為「${v.status.trim()}」`);
+    if (v.eff_date <= taipeiToday()) throw new DbError(409, '已開始適用的版本不能停用（已出單的佣金依此版本計算）；要調整請複製成新版本、設定新的生效日');
+    await client.query(`UPDATE comm_rate_ver SET status = '停用' WHERE ver_id = $1`, [verId]);
+    return { ok: true, ver_no: v.ver_no.trim() };
+  });
+}
+
+/** 刪除：只限草稿 */
+async function deleteRateVer(verId) {
+  await commReady();
+  return tx(async (client) => {
+    const v = await lockVer(client, verId);
+    if (v.status !== '草稿') throw new DbError(409, '只有草稿可以刪除');
+    await client.query('DELETE FROM comm_rate_ver WHERE ver_id = $1', [verId]);
+    return { ok: true, ver_no: v.ver_no.trim() };
+  });
+}
+
+/** 佣金帳款查詢（依出單日；可篩身分別、收支註記、關鍵字：保單號碼／經辦人／經紀人） */
+async function listCommits({ from, to, agent = '', fstatus = '', kw = '' }) {
+  await commReady();
+  const rows = await q(
+    `SELECT c.*, p.nassured, p.mprem_nt,
+            (SELECT json_agg(json_build_object('insure_kind', rtrim(d.insure_kind), 'name', a.name, 'calc', d.calc, 'pcommit', d.pcommit,
+                     'mpremium', d.mpremium, 'mcommit_nt', d.mcommit_nt) ORDER BY d.insure_kind)
+               FROM ao_commit_dtl d LEFT JOIN gl_accounts a ON a.code = rtrim(d.insure_kind) WHERE d.commit_id = c.id) AS details
+       FROM ao_commit c LEFT JOIN ao_plyedr_prem p ON p.id = c.ledger_id
+      WHERE c.dplyend BETWEEN $1 AND $2 AND ($3 = '' OR c.agent_type = $3) AND ($4 = '' OR c.fstatus = $4)
+        AND ($5 = '' OR c.ipolicy1 ILIKE $6 OR c.iofficer ILIKE $6 OR c.ibroker ILIKE $6)
+      ORDER BY c.dplyend DESC, c.id DESC LIMIT 500`, [from, to, agent, fstatus, kw, `%${kw}%`]);
+  const list = rows.map((r) => ({ ...trimRow(r), mpremium: Number(r.mpremium), mcommit_nt: Number(r.mcommit_nt), mprem_nt: Number(r.mprem_nt), details: r.details || [] }));
+  const sum = (f) => list.filter(f).reduce((t, r) => t + r.mcommit_nt, 0);
+  return {
+    rows: list,
+    totals: {
+      count: list.length, commit: sum(() => true),
+      E: sum((r) => r.agent_type === 'E'), B: sum((r) => r.agent_type === 'B'),
+      N: sum((r) => r.fstatus === 'N'), R: sum((r) => r.fstatus === 'R'),
+    },
+  };
+}
+
 module.exports = {
   DbError, getPool, taipeiToday, periodOf,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
   listPeriods, closePeriod, trialBalance, subledger,
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
+  COMM_STATUS, listRateVers, createRateVer, saveRateVer, activateRateVer, deactivateRateVer, deleteRateVer, listCommits,
 };

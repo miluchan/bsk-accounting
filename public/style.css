@@ -98,3 +98,17 @@ h3.sec small { font-weight: 400; margin-left: 6px; }
 .form-actions { margin-top: 14px; display: flex; justify-content: flex-end; gap: 8px; }
 .tag.待付款 { background: #fff3cd; color: #7a5b00; }
 .tag.已付款 { background: #dcefdc; color: var(--ok); }
+
+.tag.草稿 { background: #fff3cd; color: #7a5b00; }
+.tag.生效 { background: #dcefdc; color: var(--ok); }
+.tag.停用 { background: #eee; color: #888; }
+.tag.current { background: var(--maroon); color: #fff; }
+.grid input, .grid select { padding: 3px 5px; }
+.grid input.pct { width: 70px; text-align: right; }
+.grid input.amt { width: 80px; text-align: right; }
+.grid input.bk { width: 90px; text-transform: uppercase; }
+.modal .box.wide { width: min(980px, 100%); }
+.tag.未收費 { background: #eee; color: #666; }
+.tag.已收費 { background: #dcefdc; color: var(--ok); }
+.tag.已彙計 { background: #e3e7f7; color: #34408a; }
+.tag.已支付 { background: #e8d9d8; color: var(--maroon); }

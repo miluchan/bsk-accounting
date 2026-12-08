@@ -66,6 +66,29 @@ function payInput(b) {
   return p;
 }
 
+/** 佣金率草稿內容檢查；比率畫面輸入 %（15 = 15%） */
+function rateRows(list) {
+  if (!Array.isArray(list)) throw new HttpError(400, '缺少佣金率內容');
+  if (list.length > 300) throw new HttpError(400, '佣金率最多 300 筆');
+  return list.map((r, i) => {
+    const n = i + 1;
+    const agent = String(r.agent_type || '');
+    if (!['E', 'B'].includes(agent)) throw new HttpError(400, `第 ${n} 筆：身分別請選 公司業代／保經`);
+    const ibroker = agent === 'B' ? String(r.ibroker || '').trim().toUpperCase() : '';
+    if (!/^[A-Z0-9]{0,10}$/.test(ibroker)) throw new HttpError(400, `第 ${n} 筆：保經代號格式錯誤`);
+    const prefix = String(r.prefix || '').trim().toUpperCase();
+    if (!/^[A-Z]{2,4}$/.test(prefix)) throw new HttpError(400, `第 ${n} 筆：請選險種`);
+    const calc = String(r.calc || '');
+    if (!['R', 'F'].includes(calc)) throw new HttpError(400, `第 ${n} 筆：計算方式請選 比率／定額`);
+    const pct = Number(r.rate_pct);
+    const fixed = Number(r.fixed_amt);
+    if (calc === 'R' && !(Number.isFinite(pct) && pct >= 0 && pct <= 100)) throw new HttpError(400, `第 ${n} 筆：佣金率需在 0～100% 之間`);
+    if (calc === 'R' && Math.round(pct * 100) !== pct * 100) throw new HttpError(400, `第 ${n} 筆：佣金率最多 2 位小數`);
+    if (calc === 'F' && !(Number.isInteger(fixed) && fixed >= 0 && fixed <= 99999999)) throw new HttpError(400, `第 ${n} 筆：定額需為 0 以上的整數`);
+    return { agent_type: agent, ibroker, prefix, calc, rate: calc === 'R' ? Math.round(pct * 100) / 10000 : 0, fixed_amt: calc === 'F' ? fixed : 0 };
+  });
+}
+
 const strip = (vs) => vs.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length }));
 
 const handlers = {
@@ -110,6 +133,12 @@ const handlers = {
    * POST { op:'payreg', iclose, payee_name, payee_id, pay_cond, payee_bank, payee_account, check_no, amount, pay_date, memo }
    * POST { op:'paycfm', ids, pay_date, check_nos:{id:支票號碼} }   確認付款（立銀行存款支出）
    * POST { op:'paycancel', id, reason }          取消付款（未開支出傳票者）
+   * ── 佣金 ──
+   * GET  rates                                   佣金率版本＋內容
+   * GET  commits&from&to[&agent&fstatus&kw]      佣金帳款（依出單日）
+   * POST { op:'ratenew', copy_from, eff_date, note }    複製成新版本（草稿）
+   * POST { op:'ratesave', ver_id, eff_date, note, rows:[{agent_type, ibroker, prefix, calc, rate_pct, fixed_amt}] }
+   * POST { op:'rateon'|'rateoff'|'ratedel', ver_id }    生效／停用（生效日未到）／刪除（草稿）
    */
   async acct({ method, query, body, headers }) {
     need(method, ['GET', 'POST']);
@@ -147,6 +176,20 @@ const handlers = {
           for (const [k, v] of Object.entries(body.check_nos || {})) checkNos[Number(k)] = String(v).trim().slice(0, 20);
           return ok(await db.confirmPayments(ids, day, checkNos, user.c));
         }
+        case 'ratenew': {
+          const eff = isoDate(body.eff_date);
+          if (!eff) throw new HttpError(400, '請輸入生效日（民國 7 碼）');
+          return ok(await db.createRateVer(Number(body.copy_from) || null, eff, String(body.note || '').slice(0, 100), user.c));
+        }
+        case 'ratesave': {
+          if (!Number(body.ver_id)) throw new HttpError(400, '缺少版本');
+          const eff = body.eff_date ? isoDate(body.eff_date) : null;
+          if (body.eff_date && !eff) throw new HttpError(400, '生效日格式錯誤（民國 7 碼）');
+          return ok(await db.saveRateVer(Number(body.ver_id), { effDate: eff, note: body.note == null ? null : String(body.note).slice(0, 100), rows: rateRows(body.rows) }));
+        }
+        case 'rateon': return ok(await db.activateRateVer(Number(body.ver_id), user.c));
+        case 'rateoff': return ok(await db.deactivateRateVer(Number(body.ver_id)));
+        case 'ratedel': return ok(await db.deleteRateVer(Number(body.ver_id)));
         case 'paycancel':
           if (!Number(body.id)) throw new HttpError(400, '缺少付款單');
           if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入取消原因');
@@ -188,6 +231,12 @@ const handlers = {
       case 'suspense': { const [f, t] = range(query, 366); return ok(await db.listSuspense(f, t)); }
       case 'bank': { const [f, t] = range(query, 366); return ok(await db.listBankTxn(f, t)); }
       case 'claims': { const [f, t] = range(query, 366); return ok(await db.listClaims(f, t)); }
+      case 'rates': return ok(await db.listRateVers());
+      case 'commits': {
+        const [from, to] = range(query, 366);
+        return ok(await db.listCommits({ from, to, agent: ['E', 'B'].includes(query.agent) ? query.agent : '',
+          fstatus: ['N', 'R', 'S', 'P'].includes(query.fstatus) ? query.fstatus : '', kw: String(query.kw || '').trim().slice(0, 20) }));
+      }
       case 'payable': return ok(await db.listPayable(String(query.kw || '').trim().slice(0, 20)));
       case 'payments': { const [f, t] = range(query, 366); return ok(await db.listPayments(f, t, query.status)); }
       default: throw new HttpError(400, '不支援的查詢');

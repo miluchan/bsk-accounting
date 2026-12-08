@@ -19,6 +19,7 @@
   <button role="tab" data-tab="create" class="on">傳票開立</button>
   <button role="tab" data-tab="vouchers">傳票管理</button>
   <button role="tab" data-tab="pay">理賠付款</button>
+  <button role="tab" data-tab="comm">佣金</button>
   <button role="tab" data-tab="close">月結</button>
   <button role="tab" data-tab="trial">科目餘額表</button>
   <button role="tab" data-tab="sub">子帳</button>
@@ -72,6 +73,29 @@
     </div>
     <p class="hint">登錄（待付款）→ 確認付款（立銀行存款支出；開票需支票號碼）→ 到「傳票開立」開支出傳票（借 應付保險賠款／貸 銀行存款）。已開支出傳票的付款單要取消，請先作廢或沖正該傳票。</p>
     <div id="payOut"></div>
+  </section>
+
+  <!-- 佣金 -->
+  <section id="tab-comm" class="panel hidden">
+    <h3 class="sec">佣金率版本 <small class="hint" id="rateCur"></small></h3>
+    <div class="bar">
+      <button type="button" id="btnRates">重新整理</button>
+      <button type="button" id="btnRateNew" class="primary">新增版本（空白）</button>
+    </div>
+    <p class="hint">依<b>出單日</b>套用「已生效、生效日 ≦ 出單日」最新的版本。版本生效後不能修改，要調整請「複製為新版本」並設定新的生效日（不可早於今天，已出單的佣金不變）。保經可針對個別保經代號設定，沒設定的用「全部保經」。強制險建議用定額。</p>
+    <div id="rateOut"></div>
+
+    <h3 class="sec">佣金帳款 <small class="hint">出單時由投保系統寫入；網投（B2C）無佣金</small></h3>
+    <div class="bar">
+      <label>出單日 <input id="cmFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="cmTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>身分別 <select id="cmAgent"><option value="">全部</option><option value="E">公司業代</option><option value="B">保經</option></select></label>
+      <label>收支 <select id="cmStatus"><option value="">全部</option><option value="N">未收費</option><option value="R">已收費（可付）</option><option value="S">已彙計</option><option value="P">已支付</option></select></label>
+      <label>關鍵字 <input id="cmKw" placeholder="保單號碼／業代／保經代號" size="16"></label>
+      <button type="button" id="btnCommits" class="primary">查詢</button>
+      <button type="button" id="btnCommitsCsv">匯出 CSV</button>
+    </div>
+    <div id="cmOut"></div>
   </section>
 
   <!-- 月結 -->
