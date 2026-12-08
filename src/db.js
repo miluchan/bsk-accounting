@@ -115,7 +115,28 @@ async function pendingSources(client, from, to) {
       WHERE p.status = '已付款' AND p.pay_date BETWEEN $1 AND $2
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = p.id AND s.vtype = 'PAYMENT')
       ORDER BY p.pay_date, p.pay_no`, [from, to]);
-  return { issueRows, receiptRows, claimRows, paymentRows };
+  let commitRows = [];
+  let cpayRows = [];
+  const { rows: [t] } = await client.query(
+    "SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt");
+  if (t.commit) {
+    ({ rows: commitRows } = await client.query(
+      `SELECT c.id, rtrim(c.ipolicy1) AS ipolicy1, c.agent_type, rtrim(c.iofficer) AS iofficer, rtrim(c.ibroker) AS ibroker, c.dplyend, c.mcommit_nt,
+              COALESCE((SELECT json_agg(json_build_object('insure_kind', rtrim(d.insure_kind), 'mcommit_nt', d.mcommit_nt))
+                          FROM ao_commit_dtl d WHERE d.commit_id = c.id), '[]') AS details
+         FROM ao_commit c
+        WHERE c.iacc = '' AND c.mcommit_nt <> 0 AND c.dplyend BETWEEN $1 AND $2
+          AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = c.id AND s.vtype = 'COMMIT')
+        ORDER BY c.dplyend, c.id`, [from, to]));
+  }
+  if (t.stmt) {
+    ({ rows: cpayRows } = await client.query(
+      `SELECT id, stmt_no, payee_code, payee_name, commit_amt, withhold_amt, pay_date, bank_txn_id FROM comm_stmt
+        WHERE status = '已付款' AND voucher_no IS NULL AND pay_date BETWEEN $1 AND $2
+          AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = comm_stmt.id AND s.vtype = 'CPAY')
+        ORDER BY pay_date, stmt_no`, [from, to]));
+  }
+  return { issueRows, receiptRows, claimRows, paymentRows, commitRows, cpayRows };
 }
 
 /**
@@ -137,7 +158,7 @@ async function previewVouchers(from, to) {
   try {
     const gl = await loadGl(client);
     const p = await pendingSources(client, from, to);
-    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows);
+    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows, p);
     shiftClosed(r.vouchers, await closedSet(client), taipeiToday());
     return r;
   } finally {
@@ -151,7 +172,7 @@ async function createVouchers(from, to, user) {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('gl_voucher_batch'))");
     const gl = await loadGl(client);
     const p = await pendingSources(client, from, to);
-    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows);
+    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows, p);
     shiftClosed(r.vouchers, await closedSet(client), taipeiToday());
     let bankCode = null;
     for (const v of r.vouchers) {
@@ -172,6 +193,10 @@ async function createVouchers(from, to, user) {
       // 回寫：立帳 → 帳款檔 iacc／dacc；收費 → ircv_acc／drcv_acc；理賠結案 → 理賠帳款檔 iacc／dacc；理賠付款 → 付款單
       if (v.vtype === 'PAYMENT') {
         await client.query('UPDATE claim_pay SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, v.ledgerIds]);
+      } else if (v.vtype === 'COMMIT') {
+        await client.query('UPDATE ao_commit SET iacc = $1, dacc = $2 WHERE id = ANY($3::bigint[])', [v.voucher_no, taipeiToday(), v.ledgerIds]);
+      } else if (v.vtype === 'CPAY') {
+        await client.query('UPDATE comm_stmt SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, v.ledgerIds]);
       } else {
       const [tbl, noCol, dayCol] = v.vtype === 'CLAIM' ? ['ao_stl_close', 'iacc', 'dacc']
         : v.vtype === 'ISSUE' ? ['ao_plyedr_prem', 'iacc', 'dacc'] : ['ao_plyedr_prem', 'ircv_acc', 'drcv_acc'];
@@ -246,6 +271,10 @@ async function releaseSources(client, no) {
   await client.query(`UPDATE ao_plyedr_prem SET ircv_acc = '', drcv_acc = NULL WHERE ircv_acc = $1`, [no]);
   await client.query(`UPDATE ao_stl_close SET iacc = '', dacc = NULL WHERE iacc = $1`, [no]);
   await client.query('UPDATE claim_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
+  const { rows: [t] } = await client.query(
+    "SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt");
+  if (t.commit) await client.query(`UPDATE ao_commit SET iacc = '', dacc = NULL WHERE iacc = $1`, [no]);
+  if (t.stmt) await client.query('UPDATE comm_stmt SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   // 銀行存款檔：沖銷時建立的存入、付款時建立的支出 → 清除傳票號碼；開傳票時補建的存入（舊資料）→ 刪除，下次開立會再補建
   await client.query(`UPDATE bank_txn SET voucher_no = NULL WHERE voucher_no = $1 AND (suspense_id IS NOT NULL OR dc = 'C')`, [no]);
   await client.query(`DELETE FROM bank_txn WHERE voucher_no = $1 AND suspense_id IS NULL AND dc = 'D'`, [no]);
@@ -337,8 +366,11 @@ async function closePeriod(period, user) {
     if (open.length) throw new DbError(409, `請先結帳 ${open.join('、')}`);
     const lastDay = new Date(Date.parse(end) - 86400000).toISOString().slice(0, 10);
     const p = await pendingSources(client, start, lastDay);
-    const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length;
-    if (pending) throw new DbError(409, `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、付款 ${p.paymentRows.length}）`);
+    const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length;
+    if (pending) {
+      throw new DbError(409, `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、`
+        + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}）`);
+    }
     const { rows: [t] } = await client.query(
       `SELECT COALESCE(SUM(l.dr), 0)::bigint AS dr, COALESCE(SUM(l.cr), 0)::bigint AS cr
          FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
@@ -395,8 +427,8 @@ async function subledger(kind, asof) {
   const client = await getPool().connect();
   let gl;
   try { gl = await loadGl(client); } finally { client.release(); }
-  const code = kind === 'AP' ? (gl.map.CLAIM_AP || '2141') : gl.map.AR;
-  const sign = kind === 'AP' ? 'l.cr - l.dr' : 'l.dr - l.cr';
+  const code = kind === 'AP' ? (gl.map.CLAIM_AP || '2141') : kind === 'CM' ? (gl.map.COMM_AP || '2151') : gl.map.AR;
+  const sign = kind === 'AR' ? 'l.dr - l.cr' : 'l.cr - l.dr';
   const rows = await q(
     `SELECT l.ipolicy1 AS ref, SUM(${sign})::bigint AS balance, max(v.vdate) AS last_date
        FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
@@ -407,6 +439,18 @@ async function subledger(kind, asof) {
   if (refs.length && kind === 'AP') {
     info = await q(`SELECT rtrim(iclose) AS ref, rtrim(iclaim) AS iclaim, rtrim(ipolicy1) AS ipolicy1, dclose AS base_date, rtrim(fstl_sta) AS fstl_sta
                       FROM ao_stl_close WHERE rtrim(iclose) = ANY($1)`, [refs]);
+  } else if (refs.length && kind === 'CM') {
+    // 應付佣金：依受款人（保經代號／公司業代代號），附可付（已收費）金額
+    info = await q(
+      `SELECT x.ref, max(b.name) AS payee_name, max(u.user_name) AS officer_name, max(x.agent_type) AS agent_type,
+              SUM(x.mcommit_nt) FILTER (WHERE x.fstatus = 'R')::bigint AS payable, SUM(x.mcommit_nt) FILTER (WHERE x.fstatus = 'N')::bigint AS unreceived,
+              SUM(x.mcommit_nt) FILTER (WHERE x.fstatus = 'S')::bigint AS grouped, min(x.dplyend) AS base_date
+         FROM (SELECT CASE WHEN agent_type = 'B' THEN rtrim(ibroker) ELSE rtrim(iofficer) END AS ref, agent_type, fstatus, mcommit_nt, dplyend
+                 FROM ao_commit WHERE iacc <> '' AND fstatus IN ('N', 'R', 'S')) x
+         LEFT JOIN comm_broker b ON x.agent_type = 'B' AND b.ibroker = x.ref
+         LEFT JOIN sys_users u ON x.agent_type = 'E' AND u.user_type = 'E' AND u.user_code = x.ref
+        WHERE x.ref = ANY($1) GROUP BY x.ref`, [refs]);
+    info = info.map((r) => ({ ...r, payee_name: r.payee_name || r.officer_name || '', payable: Number(r.payable || 0), unreceived: Number(r.unreceived || 0), grouped: Number(r.grouped || 0) }));
   } else if (refs.length) {
     info = await q(`SELECT rtrim(ipolicy1) AS ref, rtrim(nassured) AS nassured, rtrim(insure_type) AS insure_type, dplyend AS base_date, mprem_nt, rtrim(frcvpay) AS frcvpay
                       FROM ao_plyedr_prem WHERE ftype = 'P' AND rtrim(ipolicy1) = ANY($1)`, [refs]);
@@ -611,7 +655,8 @@ async function listPayments(from, to, status) {
 const COMM_STATUS = { N: '未收費', R: '已收費', S: '已彙計', P: '已支付' };
 
 async function commReady() {
-  const [r] = await q("SELECT to_regclass('public.comm_rate_ver') IS NOT NULL AND to_regclass('public.ao_commit') IS NOT NULL AS ok");
+  const [r] = await q(`SELECT to_regclass('public.comm_rate_ver') IS NOT NULL AND to_regclass('public.ao_commit') IS NOT NULL
+                         AND to_regclass('public.comm_broker') IS NOT NULL AS ok`);
   if (!r.ok) throw new DbError(409, '佣金資料表尚未建立：請先部署住火系統新版並執行住火系統 /api/init');
 }
 
@@ -622,7 +667,7 @@ async function listRateVers() {
   const rates = (await q('SELECT * FROM comm_rate ORDER BY agent_type DESC, ibroker, prefix')).map(trimRow);
   for (const v of vers) v.rates = rates.filter((r) => r.ver_id === v.ver_id).map((r) => ({ ...r, rate: Number(r.rate), fixed_amt: Number(r.fixed_amt) }));
   const prefixes = (await q('SELECT prefix, label, commit_code FROM gl_premium_map ORDER BY prefix')).map(trimRow);
-  const brokers = (await q(`SELECT DISTINCT rtrim(ibroker) AS code FROM ao_plyedr_prem WHERE rtrim(ibroker) <> '' ORDER BY 1 LIMIT 200`)).map((r) => r.code);
+  const brokers = (await q(`SELECT ibroker AS code, name FROM comm_broker WHERE active ORDER BY ibroker`)).map(trimRow);
   // 目前適用：已生效、生效日 ≦ 今天的最新版本
   const today = taipeiToday();
   const current = vers.find((v) => v.status === '生效' && v.eff_date <= today);
@@ -749,11 +794,269 @@ async function listCommits({ from, to, agent = '', fstatus = '', kw = '' }) {
   };
 }
 
+/** 佣金帳款明細（主檔全部欄位＋明細） */
+async function getCommit(id) {
+  await commReady();
+  const [c] = await q('SELECT * FROM ao_commit WHERE id = $1', [Number(id) || 0]);
+  if (!c) return null;
+  const details = (await q(
+    `SELECT d.*, a.name AS account_name FROM ao_commit_dtl d LEFT JOIN gl_accounts a ON a.code = rtrim(d.insure_kind)
+      WHERE d.commit_id = $1 ORDER BY d.insure_kind`, [c.id])).map(trimRow);
+  return { ...trimRow(c), details };
+}
+
+// ═════════ 保經代號檔、保經業代檔 ═════════
+
+async function listBrokers() {
+  await commReady();
+  const brokers = (await q(
+    `SELECT b.*, (SELECT count(*) FROM comm_broker_agent a WHERE a.ibroker = b.ibroker AND a.active)::int AS agent_count
+       FROM comm_broker b ORDER BY b.ibroker`)).map(trimRow);
+  const agents = (await q('SELECT * FROM comm_broker_agent ORDER BY ibroker, agent_code')).map(trimRow);
+  // 保經業代登入代號（sys_users B）還沒建保經業代檔的
+  const unmapped = (await q(
+    `SELECT u.user_code AS code, u.user_name AS name FROM sys_users u
+      WHERE u.user_type = 'B' AND NOT EXISTS (SELECT 1 FROM comm_broker_agent a WHERE a.agent_code = u.user_code) ORDER BY 1`)).map(trimRow);
+  return { brokers, agents, unmapped };
+}
+
+async function saveBroker(b, user) {
+  await commReady();
+  await q(
+    `INSERT INTO comm_broker (ibroker, name, tax_id, owner, phone, bank_code, account_no, account_name, active, updated_by, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+     ON CONFLICT (ibroker) DO UPDATE SET name = $2, tax_id = $3, owner = $4, phone = $5, bank_code = $6, account_no = $7,
+       account_name = $8, active = $9, updated_by = $10, updated_at = now()`,
+    [b.ibroker, b.name, b.tax_id, b.owner, b.phone, b.bank_code, b.account_no, b.account_name, b.active, user || '']);
+  return { ok: true, ibroker: b.ibroker };
+}
+
+/** 存保經業代；尚未立帳、未彙計的佣金帳款，經紀人改成新的保經代號 */
+async function saveAgent(a, user) {
+  await commReady();
+  return tx(async (client) => {
+    const { rows: [b] } = await client.query('SELECT ibroker FROM comm_broker WHERE ibroker = $1', [a.ibroker]);
+    if (!b) throw new DbError(400, `保經代號 ${a.ibroker} 不存在，請先建保經代號檔`);
+    await client.query(
+      `INSERT INTO comm_broker_agent (agent_code, ibroker, name, mobile, email, active, updated_by, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+       ON CONFLICT (agent_code) DO UPDATE SET ibroker = $2, name = $3, mobile = $4, email = $5, active = $6, updated_by = $7, updated_at = now()`,
+      [a.agent_code, a.ibroker, a.name, a.mobile, a.email, a.active, user || '']);
+    let synced = 0;
+    if (a.active) {
+      const r = await client.query(
+        `UPDATE ao_commit SET ibroker = $2 WHERE agent_type = 'B' AND rtrim(iofficer) = $1 AND iacc = '' AND igroup = '' AND rtrim(ibroker) <> $2 RETURNING id`,
+        [a.agent_code, a.ibroker]);
+      synced = r.rows.length;
+      await client.query(
+        `UPDATE ao_commit_dtl d SET ibroker = $2 FROM ao_commit c
+          WHERE c.id = d.commit_id AND c.agent_type = 'B' AND rtrim(c.iofficer) = $1 AND c.iacc = '' AND c.igroup = '' AND rtrim(d.ibroker) <> $2`,
+        [a.agent_code, a.ibroker]);
+    }
+    return { ok: true, agent_code: a.agent_code, synced };
+  });
+}
+
+// ═════════ 佣金對帳單（彙計） ═════════
+
+/** 受款人名稱：保經 → 保經代號檔；公司業代 → 使用者檔姓名 */
+async function payeeInfo(client, agentType, codes) {
+  if (!codes.length) return new Map();
+  const { rows } = agentType === 'B'
+    ? await client.query('SELECT rtrim(ibroker) AS code, name, bank_code, account_no, account_name, tax_id, active FROM comm_broker WHERE rtrim(ibroker) = ANY($1)', [codes])
+    : await client.query("SELECT rtrim(user_code) AS code, user_name AS name FROM sys_users WHERE user_type = 'E' AND rtrim(user_code) = ANY($1)", [codes]);
+  return new Map(rows.map((r) => [r.code, trimRow(r)]));
+}
+
+/** 可彙計：已收費（實收實付）、已開佣金立帳傳票、尚未彙計；依收費日期間 */
+async function stmtCandidates(client, agentType, from, to) {
+  const payee = agentType === 'B' ? 'rtrim(ibroker)' : 'rtrim(iofficer)';
+  const { rows } = await client.query(
+    `SELECT ${payee} AS payee_code, count(*)::int AS cnt, SUM(mcommit_nt)::bigint AS amt, min(drcv) AS dmin, max(drcv) AS dmax
+       FROM ao_commit
+      WHERE agent_type = $1 AND fstatus = 'R' AND igroup = '' AND iacc <> '' AND drcv BETWEEN $2 AND $3
+      GROUP BY 1 ORDER BY 1`, [agentType, from, to]);
+  const { rows: [w] } = await client.query(
+    `SELECT count(*) FILTER (WHERE iacc = '')::int AS no_voucher, COALESCE(SUM(mcommit_nt) FILTER (WHERE iacc = ''), 0)::bigint AS no_voucher_amt
+       FROM ao_commit WHERE agent_type = $1 AND fstatus = 'R' AND igroup = '' AND drcv BETWEEN $2 AND $3`, [agentType, from, to]);
+  const info = await payeeInfo(client, agentType, rows.map((r) => r.payee_code));
+  const list = rows.map((r) => {
+    const x = info.get(r.payee_code) || {};
+    const amt = Number(r.amt);
+    let note = '';
+    if (amt <= 0) note = '金額不大於 0，延至下期';
+    else if (agentType === 'B' && !x.code) note = '保經代號檔沒有這個代號';
+    return { payee_code: r.payee_code, payee_name: x.name || '', cnt: r.cnt, amount: amt, dmin: r.dmin, dmax: r.dmax,
+      bank: agentType === 'B' ? `${x.bank_code || ''} ${x.account_no || ''}`.trim() : '', ok: !note, note };
+  });
+  return { list, no_voucher: w.no_voucher, no_voucher_amt: Number(w.no_voucher_amt) };
+}
+
+async function previewStatements(agentType, from, to) {
+  await commReady();
+  const client = await getPool().connect();
+  try { return { agent_type: agentType, from, to, ...(await stmtCandidates(client, agentType, from, to)) }; } finally { client.release(); }
+}
+
+async function nextStmtNo(client, day) {
+  const { rows: [r] } = await client.query(
+    `INSERT INTO policy_no_seq (prefix, day, last) VALUES ('G', $1, 1)
+     ON CONFLICT (prefix, day) DO UPDATE SET last = policy_no_seq.last + 1 RETURNING last`, [day]);
+  return `G${roc(day)}${String(r.last).padStart(4, '0')}`;
+}
+
+/** 產製對帳單：每個受款人一張（payees 可指定；金額 ≦ 0 或資料不全的略過） */
+async function createStatements(agentType, from, to, payees, user) {
+  await commReady();
+  return tx(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('comm_stmt'))");
+    const c = await stmtCandidates(client, agentType, from, to);
+    const pick = payees && payees.length ? new Set(payees) : null;
+    const info = await payeeInfo(client, agentType, c.list.map((x) => x.payee_code));
+    const day = taipeiToday();
+    const { rows: [bk] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
+    const created = [];
+    const skipped = [];
+    for (const x of c.list) {
+      if (pick && !pick.has(x.payee_code)) continue;
+      if (!x.ok) { skipped.push({ payee_code: x.payee_code, reason: x.note }); continue; }
+      const p = info.get(x.payee_code) || {};
+      const no = await nextStmtNo(client, day);
+      const payeeExpr = agentType === 'B' ? 'rtrim(ibroker)' : 'rtrim(iofficer)';
+      const { rows: [st] } = await client.query(
+        `INSERT INTO comm_stmt (stmt_no, agent_type, payee_code, payee_name, period_from, period_to, cnt, commit_amt, net_amt,
+                                payee_bank, payee_account, bank_code, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12) RETURNING id`,
+        [no, agentType, x.payee_code, x.payee_name, from, to, x.cnt, x.amount, p.bank_code || '', p.account_no || '', bk ? bk.bank_code : '', user || '']);
+      const r = await client.query(
+        `UPDATE ao_commit SET fstatus = 'S', igroup = $1, dgroup = $2
+          WHERE agent_type = $3 AND ${payeeExpr} = $4 AND fstatus = 'R' AND igroup = '' AND iacc <> '' AND drcv BETWEEN $5 AND $6 RETURNING id`,
+        [no, day, agentType, x.payee_code, from, to]);
+      if (r.rows.length !== x.cnt) throw new DbError(409, '佣金帳款在產製時有異動，請重新預覽');
+      created.push({ id: st.id, stmt_no: no, payee_code: x.payee_code, payee_name: x.payee_name, cnt: x.cnt, amount: x.amount });
+    }
+    return { created, skipped };
+  });
+}
+
+async function lockStmt(client, id) {
+  const { rows: [s] } = await client.query('SELECT * FROM comm_stmt WHERE id = $1 FOR UPDATE', [id]);
+  if (!s) throw new DbError(404, '查無對帳單');
+  return s;
+}
+
+/** 確認：保經需發票號碼／日期；公司業代可填代扣稅款；匯款需受款帳戶 */
+async function confirmStatement(id, f, user) {
+  await commReady();
+  return tx(async (client) => {
+    const s = await lockStmt(client, id);
+    if (!['已彙計', '已確認'].includes(s.status)) throw new DbError(409, `對帳單狀態為「${s.status.trim()}」`);
+    const amt = Number(s.commit_amt);
+    const w = s.agent_type === 'B' ? 0 : f.withhold_amt;
+    if (s.agent_type === 'B') {
+      if (!f.invoice_no) throw new DbError(400, '保經對帳單請輸入發票號碼');
+      if (!f.invoice_date) throw new DbError(400, '請輸入發票日期');
+    }
+    if (w > amt) throw new DbError(400, '代扣稅款不可大於佣金');
+    if (f.pay_cond === '3' && (!f.payee_bank || !f.payee_account)) throw new DbError(400, '匯款請輸入受款銀行代碼與帳號');
+    await client.query(
+      `UPDATE comm_stmt SET status = '已確認', invoice_no = $2, invoice_date = $3, withhold_amt = $4, net_amt = $5, pay_cond = $6,
+              payee_bank = $7, payee_account = $8, memo = $9, confirmed_by = $10, confirmed_at = now() WHERE id = $1`,
+      [id, s.agent_type === 'B' ? f.invoice_no : '', s.agent_type === 'B' ? f.invoice_date : null, w, amt - w, f.pay_cond,
+        f.pay_cond === '3' ? f.payee_bank : '', f.pay_cond === '3' ? f.payee_account : '', f.memo || '', user || '']);
+    return { ok: true, stmt_no: s.stmt_no.trim(), net_amt: amt - w };
+  });
+}
+
+/** 付款：已確認 → 已付款，立銀存支出（實付），佣金帳款改已支付 */
+async function payStatements(ids, payDate, user) {
+  await commReady();
+  const day = payDate || taipeiToday();
+  if (day > taipeiToday()) throw new DbError(400, '付款日不可晚於今天');
+  return tx(async (client) => {
+    await assertOpen(client, day, '付款');
+    const { rows } = await client.query('SELECT * FROM comm_stmt WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE', [ids]);
+    if (!rows.length) throw new DbError(404, '查無對帳單');
+    const paid = [];
+    const skipped = [];
+    for (const s of rows) {
+      const no = s.stmt_no.trim();
+      if (s.status !== '已確認') { skipped.push({ stmt_no: no, reason: `狀態為「${s.status.trim()}」，請先確認` }); continue; }
+      let txnId = null;
+      if (Number(s.net_amt) > 0) {
+        const { rows: [t] } = await client.query(
+          `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond) VALUES ($1, $2, 'C', $3, $4, $5, $6) RETURNING id`,
+          [day, s.bank_code.trim() || 'B001', s.net_amt, `佣金付款 ${s.payee_code.trim()} ${s.payee_name.trim()}`.slice(0, 100), no, s.pay_cond]);
+        txnId = t.id;
+      }
+      await client.query(`UPDATE comm_stmt SET status = '已付款', pay_date = $2, bank_txn_id = $3, paid_by = $4, paid_at = now() WHERE id = $1`,
+        [s.id, day, txnId, user || '']);
+      await client.query(`UPDATE ao_commit SET fstatus = 'P', ipay = $1, dpay = $2 WHERE igroup = $1`, [no, day]);
+      paid.push(no);
+    }
+    return { paid, skipped, pay_date: day };
+  });
+}
+
+/** 取消付款：已付款、還沒開佣金付款傳票 → 已確認，刪除銀存支出 */
+async function unpayStatement(id) {
+  await commReady();
+  return tx(async (client) => {
+    const s = await lockStmt(client, id);
+    if (s.status !== '已付款') throw new DbError(409, `對帳單狀態為「${s.status.trim()}」`);
+    if (s.voucher_no) throw new DbError(409, `已開立佣金付款傳票 ${s.voucher_no.trim()}，請先作廢或沖正該傳票`);
+    await assertOpen(client, s.pay_date, '取消付款');
+    await client.query(`UPDATE comm_stmt SET status = '已確認', pay_date = NULL, bank_txn_id = NULL, paid_by = '', paid_at = NULL WHERE id = $1`, [id]);
+    if (s.bank_txn_id) await client.query('DELETE FROM bank_txn WHERE id = $1 AND voucher_no IS NULL', [s.bank_txn_id]);
+    await client.query(`UPDATE ao_commit SET fstatus = 'S', ipay = '', dpay = NULL WHERE igroup = $1`, [s.stmt_no.trim()]);
+    return { ok: true, stmt_no: s.stmt_no.trim() };
+  });
+}
+
+/** 作廢：未付款的對帳單；佣金帳款放回已收費、清除彙計單號 */
+async function voidStatement(id, reason, user) {
+  await commReady();
+  return tx(async (client) => {
+    const s = await lockStmt(client, id);
+    if (!['已彙計', '已確認'].includes(s.status)) throw new DbError(409, s.status === '已付款' ? '已付款的對帳單請先取消付款' : `對帳單狀態為「${s.status.trim()}」`);
+    await client.query(`UPDATE comm_stmt SET status = '已作廢', voided_at = now(), void_reason = $2 WHERE id = $1`,
+      [id, `${String(reason || '').slice(0, 80)}（${user || ''}）`]);
+    await client.query(`UPDATE ao_commit SET fstatus = 'R', igroup = '', dgroup = NULL WHERE igroup = $1`, [s.stmt_no.trim()]);
+    return { ok: true, stmt_no: s.stmt_no.trim() };
+  });
+}
+
+async function listStatements(from, to, agentType, status) {
+  await commReady();
+  return (await q(
+    `SELECT * FROM comm_stmt WHERE (created_at AT TIME ZONE 'Asia/Taipei')::date BETWEEN $1 AND $2
+        AND ($3 = '' OR agent_type = $3) AND ($4 = '' OR status = $4) ORDER BY id DESC LIMIT 500`,
+    [from, to, agentType || '', status || ''])).map(trimRow);
+}
+
+/** 對帳單內容（列印用）：表頭＋佣金帳款明細＋受款人資料 */
+async function getStatement(id) {
+  await commReady();
+  const [s] = await q('SELECT * FROM comm_stmt WHERE id = $1', [Number(id) || 0]);
+  if (!s) return null;
+  const items = (await q(
+    `SELECT c.id, rtrim(c.ipolicy1) AS ipolicy1, c.dplyend, c.drcv, rtrim(c.ircv) AS ircv, rtrim(c.iofficer) AS iofficer, c.mpremium, c.mcommit_nt,
+            p.nassured, (SELECT string_agg(rtrim(d.insure_kind) || CASE WHEN d.calc = 'F' THEN ' 定額' ELSE ' ' || round(d.pcommit * 100, 2) || '%' END, '、')
+                           FROM ao_commit_dtl d WHERE d.commit_id = c.id) AS kinds
+       FROM ao_commit c LEFT JOIN ao_plyedr_prem p ON p.id = c.ledger_id
+      WHERE c.igroup = $1 ORDER BY c.drcv, c.ipolicy1`, [s.stmt_no.trim()])).map(trimRow);
+  let payee = null;
+  if (s.agent_type === 'B') [payee] = (await q('SELECT * FROM comm_broker WHERE ibroker = $1', [s.payee_code.trim()])).map(trimRow);
+  return { ...trimRow(s), items: items.map((x) => ({ ...x, mpremium: Number(x.mpremium), mcommit_nt: Number(x.mcommit_nt) })), payee };
+}
+
 module.exports = {
   DbError, getPool, taipeiToday, periodOf,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
   listPeriods, closePeriod, trialBalance, subledger,
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
+  getCommit, listBrokers, saveBroker, saveAgent,
+  previewStatements, createStatements, confirmStatement, payStatements, unpayStatement, voidStatement, listStatements, getStatement,
   COMM_STATUS, listRateVers, createRateVer, saveRateVer, activateRateVer, deactivateRateVer, deleteRateVer, listCommits,
 };

@@ -34,16 +34,21 @@ test('佣金帳款檔與佣金率版本', async () => {
   await db.getPool().query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
   // 先有舊保單（佣金資料表還沒建立時出單 → 照常出單，不建佣金）
   await fire.run('init', { method: 'GET' });
-  await db.getPool().query('DROP TABLE ao_commit_dtl, ao_commit, comm_rate, comm_rate_ver');
   const old = await issue({ t: 'E', c: 'E00001' }, [{ kind: 'TA', premium: 2100, start: '1151210', end: '1151215' }], true);
   assert.strictEqual(old.status, 200, JSON.stringify(old.data));
+  await db.getPool().query('DELETE FROM ao_commit'); // 模擬上線前出單、沒有佣金帳款
   const init = await fire.run('init', { method: 'GET' });
   assert.strictEqual(init.status, 200, JSON.stringify(init.data));
   assert.strictEqual(init.data.commission.created, 1, '補建舊保單');
   const oc = await commitOf(old.data.policies[0].policyNo);
-  assert.strictEqual(oc.mcommit_nt, 300, 'TA 2100 → 未稅 2000 × 15%');
+  assert.strictEqual(oc.mcommit_nt, 315, 'TA 出單保費 2100 × 15%');
   assert.strictEqual(oc.fstatus, 'R', '已收費的補建為已收費');
   assert.strictEqual((await fire.run('init', { method: 'GET' })).data.commission.created, 0, '可重複執行');
+  // 舊版（未稅保費）算出的、尚未立帳的佣金 → init 重算
+  await db.getPool().query(`UPDATE ao_commit SET mpremium = 2000, mcommit = 300, mcommit_nt = 300`);
+  const re = await fire.run('init', { method: 'GET' });
+  assert.deepStrictEqual([re.data.commission.recalculated, re.data.commission.created], [1, 1]);
+  assert.strictEqual((await commitOf(old.data.policies[0].policyNo)).mcommit_nt, 315);
 
   // B2C 網投：無佣金
   const c2b = await issue(null, [{ kind: 'AC', premium: 10500, start: '1151210', end: '1161210' }], true);
@@ -56,20 +61,19 @@ test('佣金帳款檔與佣金率版本', async () => {
   assert.deepStrictEqual([r.agent_type, r.mcommit_nt, r.insure_kind.trim(), r.calc, r.fstatus, r.ver_no.trim()], ['E', 250, '5122', 'F', 'R', 'V001']);
   assert.strictEqual(Number(r.mpremium), 1448, '強制險免營業稅');
   r = await commitOf(ac);
-  assert.deepStrictEqual([r.mcommit_nt, r.insure_kind.trim(), Number(r.pcommit)], [3906, '5123', 0.15]);
-  assert.strictEqual(Number(r.mpremium), 26042.8571);
+  assert.deepStrictEqual([r.mcommit_nt, r.insure_kind.trim(), Number(r.pcommit)], [4102, '5123', 0.15]);
+  assert.strictEqual(Number(r.mpremium), 27345, '計佣保費＝出單保費');
   assert.ok(r.ircv.trim().startsWith('R'));
 
   // 保經：25%，未繳費 → 未收費
   const b = await issue({ t: 'B', c: 'BK0001' }, [{ kind: 'TA', premium: 1050, start: '1151210', end: '1151215' }], false);
   r = await commitOf(b.data.policies[0].policyNo);
-  assert.deepStrictEqual([r.agent_type, r.ibroker.trim(), r.mcommit_nt, r.fstatus], ['B', 'BK0001', 250, 'N']);
+  assert.deepStrictEqual([r.agent_type, r.ibroker.trim(), r.mcommit_nt, r.fstatus], ['B', 'BK0001', 263, 'N']);
 
   // ── 佣金率版本 ──
   let rates = (await acct('GET', { op: 'rates' })).data;
   assert.strictEqual(rates.current, 'V001');
   assert.strictEqual(rates.versions[0].rates.length, 8);
-  assert.deepStrictEqual(rates.brokers, ['BK0001']);
   assert.strictEqual((await acct('POST', { op: 'ratesave', ver_id: rates.versions[0].ver_id, rows: [] })).status, 409, '生效版本不能改');
   assert.strictEqual((await acct('POST', { op: 'rateoff', ver_id: rates.versions[0].ver_id })).status, 409, '已適用不能停用');
 
@@ -94,9 +98,9 @@ test('佣金帳款檔與佣金率版本', async () => {
   const b1 = await issue({ t: 'B', c: 'BK0001' }, [{ kind: 'AC', premium: 10500, start: '1151210', end: '1161210' }], true);
   const b2 = await issue({ t: 'B', c: 'BK0002' }, [{ kind: 'AC', premium: 10500, start: '1151210', end: '1161210' }], true);
   r = await commitOf(b1.data.policies[0].policyNo);
-  assert.deepStrictEqual([r.mcommit_nt, r.ver_no.trim()], [3000, 'V002']);
-  assert.strictEqual((await commitOf(b2.data.policies[0].policyNo)).mcommit_nt, 2500);
-  assert.strictEqual((await commitOf(ac)).mcommit_nt, 3906);
+  assert.deepStrictEqual([r.mcommit_nt, r.ver_no.trim()], [3150, 'V002']);
+  assert.strictEqual((await commitOf(b2.data.policies[0].policyNo)).mcommit_nt, 2625);
+  assert.strictEqual((await commitOf(ac)).mcommit_nt, 4102);
 
   // 未來版本可停用；草稿可刪
   const fv = await acct('POST', { op: 'ratenew', copy_from: nv.data.ver_id, eff_date: roc(plus(30)) });
@@ -112,8 +116,8 @@ test('佣金帳款檔與佣金率版本', async () => {
   // 佣金帳款查詢
   const cm = (await acct('GET', { op: 'commits', ...rng })).data;
   assert.strictEqual(cm.rows.length, 6);
-  assert.strictEqual(cm.totals.B, 250 + 3000 + 2500);
-  assert.strictEqual(cm.totals.N, 250);
+  assert.strictEqual(cm.totals.B, 263 + 3150 + 2625);
+  assert.strictEqual(cm.totals.N, 263);
   assert.strictEqual(cm.rows.find((x) => x.ipolicy1 === ac).details[0].name, '佣金支出－任意汽車保險');
   assert.strictEqual((await acct('GET', { op: 'commits', ...rng, agent: 'E', kw: 'E00001' })).data.rows.length, 3);
 });

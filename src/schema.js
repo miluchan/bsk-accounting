@@ -55,4 +55,51 @@ CREATE INDEX IF NOT EXISTS claim_pay_x1 ON claim_pay (iclose);
 CREATE INDEX IF NOT EXISTS claim_pay_x2 ON claim_pay (status, pay_date);
 -- 銀行存款檔單號放得下付款單號（13 碼）
 ALTER TABLE bank_txn ALTER COLUMN ref_no TYPE VARCHAR(20);
+
+-- ═════════ 佣金：科目、對帳單（佣金帳款檔、保經代號檔由住火系統 /api/init 建立） ═════════
+INSERT INTO gl_accounts (code, name, category, dc) VALUES
+  ('5191', '營業稅',   '費用', 'D'),
+  ('2171', '代扣稅款', '負債', 'C')
+ON CONFLICT (code) DO NOTHING;
+INSERT INTO gl_account_map (map_key, account_code, note) VALUES
+  ('TAX_EXP', '5191', '營業稅（保費外加、公司負擔）'),
+  ('WHT', '2171', '代扣稅款')
+ON CONFLICT (map_key) DO NOTHING;
+UPDATE gl_account_map SET note = '應付營業稅（保費外加）' WHERE map_key = 'TAX';
+
+-- 佣金對帳單（＝佣金帳款檔彙計單號 igroup）：已彙計 → 已確認 → 已付款（立銀存支出）→ 佣金付款傳票；未付款可作廢
+CREATE TABLE IF NOT EXISTS comm_stmt (
+  id            BIGSERIAL   PRIMARY KEY,
+  stmt_no       VARCHAR(12) NOT NULL UNIQUE,          -- G + 民國年月日 + 4 碼
+  agent_type    CHAR(1)     NOT NULL CHECK (agent_type IN ('E', 'B')),
+  payee_code    VARCHAR(10) NOT NULL,                 -- 保經代號／公司業代代號
+  payee_name    VARCHAR(60) NOT NULL DEFAULT '',
+  period_from   DATE        NOT NULL,                 -- 收費日期間
+  period_to     DATE        NOT NULL,
+  cnt           INTEGER     NOT NULL DEFAULT 0,
+  commit_amt    NUMERIC(14,0) NOT NULL,               -- 佣金合計
+  withhold_amt  NUMERIC(14,0) NOT NULL DEFAULT 0,     -- 代扣稅款
+  net_amt       NUMERIC(14,0) NOT NULL,               -- 實付
+  invoice_no    VARCHAR(10) NOT NULL DEFAULT '',      -- 保經：統一發票號碼
+  invoice_date  DATE,
+  pay_cond      CHAR(1)     NOT NULL DEFAULT '3',     -- 1 現金 2 開票 3 匯款
+  payee_bank    VARCHAR(7)  NOT NULL DEFAULT '',
+  payee_account VARCHAR(20) NOT NULL DEFAULT '',
+  bank_code     VARCHAR(8)  NOT NULL DEFAULT '',      -- 付款帳戶
+  status        VARCHAR(4)  NOT NULL DEFAULT '已彙計', -- 已彙計 / 已確認 / 已付款 / 已作廢
+  pay_date      DATE,
+  bank_txn_id   BIGINT,
+  voucher_no    VARCHAR(16),                          -- 佣金付款傳票
+  memo          VARCHAR(100) NOT NULL DEFAULT '',
+  created_by    VARCHAR(10) NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  confirmed_by  VARCHAR(10) NOT NULL DEFAULT '',
+  confirmed_at  TIMESTAMPTZ,
+  paid_by       VARCHAR(10) NOT NULL DEFAULT '',
+  paid_at       TIMESTAMPTZ,
+  voided_at     TIMESTAMPTZ,
+  void_reason   VARCHAR(100) NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS comm_stmt_x1 ON comm_stmt (agent_type, payee_code);
+CREATE INDEX IF NOT EXISTS comm_stmt_x2 ON comm_stmt (status, created_at);
 `;

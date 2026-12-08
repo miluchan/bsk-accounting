@@ -20,6 +20,8 @@
   <button role="tab" data-tab="vouchers">傳票管理</button>
   <button role="tab" data-tab="pay">理賠付款</button>
   <button role="tab" data-tab="comm">佣金</button>
+  <button role="tab" data-tab="stmt">佣金對帳單</button>
+  <button role="tab" data-tab="broker">保經資料</button>
   <button role="tab" data-tab="close">月結</button>
   <button role="tab" data-tab="trial">科目餘額表</button>
   <button role="tab" data-tab="sub">子帳</button>
@@ -34,7 +36,7 @@
       <label>至 <input id="cTo" class="d7" maxlength="7" inputmode="numeric"></label>
       <button type="button" id="btnPreview">預覽</button>
       <button type="button" id="btnCreate" class="primary">開立傳票</button>
-      <span class="hint">出單立帳、收費（收入傳票）、理賠結案、理賠付款（支出傳票）；已開立的不會重開。來源月份已結帳者改用今天開立。</span>
+      <span class="hint">出單立帳（營業稅外加）、收費（收入傳票）、理賠結案、理賠付款、佣金立帳、佣金付款（支出傳票）；已開立的不會重開。來源月份已結帳者改用今天開立。</span>
     </div>
     <div id="createOut"></div>
   </section>
@@ -98,6 +100,42 @@
     <div id="cmOut"></div>
   </section>
 
+  <!-- 佣金對帳單 -->
+  <section id="tab-stmt" class="panel hidden">
+    <h3 class="sec">產製對帳單 <small class="hint">自訂收費日期間；公司業代、保經分開；只收已收費（實收實付）且已開佣金立帳傳票的佣金</small></h3>
+    <div class="bar">
+      <label>身分別 <select id="stAgent"><option value="E">公司業代</option><option value="B">保經</option></select></label>
+      <label>收費日 <input id="stFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="stTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnStPreview">預覽</button>
+      <button type="button" id="btnStCreate" class="primary">產製勾選的對帳單</button>
+    </div>
+    <div id="stPrevOut"></div>
+
+    <h3 class="sec">對帳單</h3>
+    <div class="bar">
+      <label>產製日 <input id="slFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="slTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>身分別 <select id="slAgent"><option value="">全部</option><option value="E">公司業代</option><option value="B">保經</option></select></label>
+      <label>狀態 <select id="slStatus"><option value="">全部</option><option>已彙計</option><option>已確認</option><option>已付款</option><option>已作廢</option></select></label>
+      <button type="button" id="btnStList">查詢</button>
+      <label>付款日 <input id="slPayDate" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnStPay" class="primary">勾選的付款</button>
+    </div>
+    <p class="hint">已彙計 →「確認」（保經填發票號碼／日期；公司業代可填代扣稅款）→ 付款（立銀存支出、佣金已支付）→ 到「傳票開立」開佣金付款傳票（借 應付佣金／貸 銀行存款、代扣稅款）。未付款可作廢（佣金放回可付）；已付款未開傳票可取消付款。</p>
+    <div id="stListOut"></div>
+  </section>
+
+  <!-- 保經資料 -->
+  <section id="tab-broker" class="panel hidden">
+    <h3 class="sec">保經代號檔 <small class="hint">保險經紀人 B＋3 碼、保險代理人 A＋3 碼</small></h3>
+    <div class="bar"><button type="button" id="btnBkNew" class="primary">新增保經公司</button><button type="button" id="btnBkReload">重新整理</button></div>
+    <div id="bkOut"></div>
+    <h3 class="sec">保經業代檔 <small class="hint">業代代號＝保經業代登入代號；出單時依此帶出保經代號計佣</small></h3>
+    <div class="bar"><button type="button" id="btnAgNew" class="primary">新增保經業代</button></div>
+    <div id="agOut"></div>
+  </section>
+
   <!-- 月結 -->
   <section id="tab-close" class="panel hidden">
     <div class="bar">
@@ -123,7 +161,7 @@
   <!-- 子帳 -->
   <section id="tab-sub" class="panel hidden">
     <div class="bar">
-      <label>子帳 <select id="sKind"><option value="AR">應收保費（依保單）</option><option value="AP">應付保險賠款（依賠款）</option></select></label>
+      <label>子帳 <select id="sKind"><option value="AR">應收保費（依保單）</option><option value="AP">應付保險賠款（依賠款）</option><option value="CM">應付佣金（依受款人）</option></select></label>
       <label>截至 <input id="sAsof" class="d7" maxlength="7" inputmode="numeric"></label>
       <button type="button" id="btnSub" class="primary">查詢</button>
       <button type="button" id="btnSubCsv">匯出 CSV</button>

@@ -89,6 +89,37 @@ function rateRows(list) {
   });
 }
 
+const txt = (v, n) => String(v ?? '').trim().slice(0, n);
+const okBool = (v) => v === undefined ? true : v === true || v === 'true' || v === 1 || v === '1';
+
+/** 保經代號檔欄位檢查 */
+function brokerInput(b) {
+  const r = {
+    ibroker: txt(b.ibroker, 10).toUpperCase(), name: txt(b.name, 60), tax_id: txt(b.tax_id, 8), owner: txt(b.owner, 30),
+    phone: txt(b.phone, 20), bank_code: txt(b.bank_code, 7), account_no: txt(b.account_no, 20).replace(/[\s-]/g, ''),
+    account_name: txt(b.account_name, 60), active: okBool(b.active),
+  };
+  if (!/^[AB]\d{3}$/.test(r.ibroker)) throw new HttpError(400, '保經代號格式：保險經紀人 B＋3 碼數字、保險代理人 A＋3 碼數字（例 B001、A001）');
+  if (!r.name) throw new HttpError(400, '請輸入保經公司名稱');
+  if (r.tax_id && !/^\d{8}$/.test(r.tax_id)) throw new HttpError(400, '統一編號需為 8 碼數字');
+  if (r.phone && !/^[0-9()#\-\s]{6,20}$/.test(r.phone)) throw new HttpError(400, '公司電話格式錯誤');
+  if (r.bank_code && !/^\d{3,7}$/.test(r.bank_code)) throw new HttpError(400, '匯款銀行代碼需為 3～7 碼數字');
+  if (r.account_no && !/^\d{6,16}$/.test(r.account_no)) throw new HttpError(400, '匯款帳號需為 6～16 碼數字');
+  if (Boolean(r.bank_code) !== Boolean(r.account_no)) throw new HttpError(400, '匯款銀行代碼與帳號要一起填');
+  return r;
+}
+/** 保經業代檔欄位檢查 */
+function agentInput(a) {
+  const r = { agent_code: txt(a.agent_code, 10), ibroker: txt(a.ibroker, 10).toUpperCase(), name: txt(a.name, 30),
+    mobile: txt(a.mobile, 10), email: txt(a.email, 80), active: okBool(a.active) };
+  if (!/^[A-Za-z0-9]{1,10}$/.test(r.agent_code)) throw new HttpError(400, '業代代號需為 1～10 碼英數字');
+  if (!/^[AB]\d{3}$/.test(r.ibroker)) throw new HttpError(400, '請選保經代號');
+  if (!r.name) throw new HttpError(400, '請輸入業代姓名');
+  if (r.mobile && !/^09\d{8}$/.test(r.mobile)) throw new HttpError(400, '手機號碼格式：09 開頭 10 碼');
+  if (r.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email)) throw new HttpError(400, 'email 格式錯誤');
+  return r;
+}
+
 const strip = (vs) => vs.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length }));
 
 const handlers = {
@@ -139,6 +170,15 @@ const handlers = {
    * POST { op:'ratenew', copy_from, eff_date, note }    複製成新版本（草稿）
    * POST { op:'ratesave', ver_id, eff_date, note, rows:[{agent_type, ibroker, prefix, calc, rate_pct, fixed_amt}] }
    * POST { op:'rateon'|'rateoff'|'ratedel', ver_id }    生效／停用（生效日未到）／刪除（草稿）
+   * GET  commit&id                               佣金帳款全部欄位＋明細
+   * GET  brokers                                 保經代號檔＋保經業代檔
+   * POST { op:'brokersave', ibroker, name, tax_id, owner, phone, bank_code, account_no, account_name, active }
+   * POST { op:'agentsave', agent_code, ibroker, name, mobile, email, active }
+   * ── 佣金對帳單（自訂收費日期間；公司業代、保經分開） ──
+   * GET  stmtpreview&agent&from&to  /  stmts&from&to[&agent&status]  /  stmt&id
+   * POST { op:'stmtcreate', agent, from, to, payees? }
+   * POST { op:'stmtconfirm', id, invoice_no, invoice_date, withhold_amt, pay_cond, payee_bank, payee_account, memo }
+   * POST { op:'stmtpay', ids, pay_date } | { op:'stmtunpay', id } | { op:'stmtvoid', id, reason }
    */
   async acct({ method, query, body, headers }) {
     need(method, ['GET', 'POST']);
@@ -190,6 +230,43 @@ const handlers = {
         case 'rateon': return ok(await db.activateRateVer(Number(body.ver_id), user.c));
         case 'rateoff': return ok(await db.deactivateRateVer(Number(body.ver_id)));
         case 'ratedel': return ok(await db.deleteRateVer(Number(body.ver_id)));
+        case 'brokersave': return ok(await db.saveBroker(brokerInput(body), user.c));
+        case 'agentsave': return ok(await db.saveAgent(agentInput(body), user.c));
+        case 'stmtcreate': {
+          const [from, to] = range(body, 366);
+          const agent = body.agent === 'B' ? 'B' : body.agent === 'E' ? 'E' : null;
+          if (!agent) throw new HttpError(400, '請選身分別（公司業代／保經）');
+          const payees = Array.isArray(body.payees) ? body.payees.map((x) => txt(x, 10)).filter(Boolean).slice(0, 500) : null;
+          return ok(await db.createStatements(agent, from, to, payees, user.c));
+        }
+        case 'stmtconfirm': {
+          if (!Number(body.id)) throw new HttpError(400, '缺少對帳單');
+          const f = { invoice_no: txt(body.invoice_no, 10).toUpperCase(), invoice_date: body.invoice_date ? isoDate(body.invoice_date) : null,
+            withhold_amt: Number(body.withhold_amt || 0), pay_cond: txt(body.pay_cond || '3', 1),
+            payee_bank: txt(body.payee_bank, 7), payee_account: txt(body.payee_account, 20).replace(/[\s-]/g, ''), memo: txt(body.memo, 100) };
+          if (f.invoice_no && !/^[A-Z]{2}\d{8}$/.test(f.invoice_no)) throw new HttpError(400, '發票號碼格式：2 碼英文＋8 碼數字');
+          if (body.invoice_date && !f.invoice_date) throw new HttpError(400, '發票日期格式錯誤（民國 7 碼）');
+          if (f.invoice_date && f.invoice_date > db.taipeiToday()) throw new HttpError(400, '發票日期不可晚於今天');
+          if (!Number.isInteger(f.withhold_amt) || f.withhold_amt < 0) throw new HttpError(400, '代扣稅款需為 0 以上的整數');
+          if (!['1', '2', '3'].includes(f.pay_cond)) throw new HttpError(400, '付款方式請選 現金／開票／匯款');
+          if (f.payee_bank && !/^\d{3,7}$/.test(f.payee_bank)) throw new HttpError(400, '受款銀行代碼需為 3～7 碼數字');
+          if (f.payee_account && !/^\d{6,16}$/.test(f.payee_account)) throw new HttpError(400, '受款帳號需為 6～16 碼數字');
+          return ok(await db.confirmStatement(Number(body.id), f, user.c));
+        }
+        case 'stmtpay': {
+          const ids = (Array.isArray(body.ids) ? body.ids : [body.id]).map(Number).filter((n) => n > 0).slice(0, 300);
+          if (!ids.length) throw new HttpError(400, '請選擇對帳單');
+          const day = body.pay_date ? isoDate(body.pay_date) : null;
+          if (body.pay_date && !day) throw new HttpError(400, '付款日格式錯誤（民國 7 碼）');
+          return ok(await db.payStatements(ids, day, user.c));
+        }
+        case 'stmtunpay':
+          if (!Number(body.id)) throw new HttpError(400, '缺少對帳單');
+          return ok(await db.unpayStatement(Number(body.id)));
+        case 'stmtvoid':
+          if (!Number(body.id)) throw new HttpError(400, '缺少對帳單');
+          if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入作廢原因');
+          return ok(await db.voidStatement(Number(body.id), body.reason, user.c));
         case 'paycancel':
           if (!Number(body.id)) throw new HttpError(400, '缺少付款單');
           if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入取消原因');
@@ -216,7 +293,7 @@ const handlers = {
       case 'periods': return ok(await db.listPeriods());
       case 'trial': return ok(await db.trialBalance(period(query.period), query.unposted === '1'));
       case 'sub': {
-        const kind = query.kind === 'AP' ? 'AP' : 'AR';
+        const kind = ['AP', 'CM'].includes(query.kind) ? query.kind : 'AR';
         const asof = isoDate(query.asof) || db.taipeiToday();
         return ok(await db.subledger(kind, asof));
       }
@@ -232,6 +309,26 @@ const handlers = {
       case 'bank': { const [f, t] = range(query, 366); return ok(await db.listBankTxn(f, t)); }
       case 'claims': { const [f, t] = range(query, 366); return ok(await db.listClaims(f, t)); }
       case 'rates': return ok(await db.listRateVers());
+      case 'commit': {
+        const r = await db.getCommit(query.id);
+        if (!r) throw new HttpError(404, '查無佣金帳款');
+        return ok(r);
+      }
+      case 'brokers': return ok(await db.listBrokers());
+      case 'stmtpreview': {
+        const [from, to] = range(query, 366);
+        return ok(await db.previewStatements(query.agent === 'B' ? 'B' : 'E', from, to));
+      }
+      case 'stmts': {
+        const [from, to] = range(query, 366);
+        return ok(await db.listStatements(from, to, ['E', 'B'].includes(query.agent) ? query.agent : '',
+          ['已彙計', '已確認', '已付款', '已作廢'].includes(query.status) ? query.status : ''));
+      }
+      case 'stmt': {
+        const r = await db.getStatement(query.id);
+        if (!r) throw new HttpError(404, '查無對帳單');
+        return ok(r);
+      }
       case 'commits': {
         const [from, to] = range(query, 366);
         return ok(await db.listCommits({ from, to, agent: ['E', 'B'].includes(query.agent) ? query.agent : '',

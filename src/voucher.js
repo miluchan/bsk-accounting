@@ -3,9 +3,8 @@
  *
  * 事件（每天、每種事件各開一張傳票；同一筆帳款同一事件只會開一次）
  *   ISSUE   出單立帳（依出單日 dplyend）  轉帳傳票
- *           借 應收保費（逐張保單）
- *           貸 保費收入（依保單字軌對應科目，彙總）
- *           貸 應付營業稅（保費內含稅：保費 × 稅率 ÷ (1+稅率)，彙總）
+ *           借 應收保費（逐張保單）／貸 保費收入（依保單字軌對應科目，彙總）：出單保費＝實收保費
+ *           借 營業稅／貸 應付營業稅（營業稅外加、公司負擔：保費 × 稅率，逐張四捨五入後彙總）
  *   RECEIPT 收費沖銷（frcvpay = P，依繳費日 dpay）  收入傳票
  *           借 銀行存款（彙總）
  *           貸 應收保費（逐張保單）
@@ -16,6 +15,11 @@
  *   PAYMENT 理賠付款（付款單 claim_pay，已付款，依付款日 pay_date）  支出傳票
  *           借 應付保險賠款（逐案，子帳欄位放賠款號碼）／貸 銀行存款（彙總）
  *           同時壓付款單、銀行存款檔（支出）的傳票號碼
+ *
+ *   COMMIT  佣金立帳（佣金帳款檔 ao_commit，依出單日 dplyend）  轉帳傳票
+ *           借 佣金支出（依明細險類 insure_kind＝科目代碼，彙總）／貸 應付佣金（依受款人：保經代號／公司業代代號）
+ *   CPAY    佣金付款（佣金對帳單 comm_stmt，已付款，依付款日 pay_date）  支出傳票
+ *           借 應付佣金（依受款人）／貸 銀行存款（實付）、代扣稅款（扣繳）
  *
  * 科目代碼、保單字軌對應的收入科目與營業稅率都放在資料表，可直接在 DB 修改
  */
@@ -141,14 +145,18 @@ INSERT INTO gl_accounts (code, name, category, dc) VALUES
   ('4131', '保費收入－旅行平安保險',       '收入', 'C'),
   ('2141', '應付保險賠款',                 '負債', 'C'),
   ('5111', '保險賠款－強制汽車責任保險',   '費用', 'D'),
-  ('5112', '保險賠款－任意汽車保險',       '費用', 'D')
+  ('5112', '保險賠款－任意汽車保險',       '費用', 'D'),
+  ('5191', '營業稅',                       '費用', 'D'),
+  ('2171', '代扣稅款',                     '負債', 'C')
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO gl_account_map (map_key, account_code, note) VALUES
   ('AR',   '1151', '應收保費'),
   ('BANK', '1113', '收費入帳銀行'),
-  ('TAX',  '2131', '保費內含營業稅'),
-  ('CLAIM_AP', '2141', '理賠結案應付賠款')
+  ('TAX',  '2131', '應付營業稅（保費外加）'),
+  ('CLAIM_AP', '2141', '理賠結案應付賠款'),
+  ('TAX_EXP', '5191', '營業稅（保費外加、公司負擔）'),
+  ('WHT', '2171', '代扣稅款')
 ON CONFLICT (map_key) DO NOTHING;
 
 INSERT INTO bank_accounts (bank_code, bank_name, account_no, account_code, is_default) VALUES
@@ -176,8 +184,15 @@ const DEFAULT_GL = {
     { code: '2141', name: '應付保險賠款', category: '負債', dc: 'C' },
     { code: '5111', name: '保險賠款－強制汽車責任保險', category: '費用', dc: 'D' },
     { code: '5112', name: '保險賠款－任意汽車保險', category: '費用', dc: 'D' },
+    { code: '5191', name: '營業稅', category: '費用', dc: 'D' },
+    { code: '2151', name: '應付佣金', category: '負債', dc: 'C' },
+    { code: '2171', name: '代扣稅款', category: '負債', dc: 'C' },
+    { code: '5121', name: '佣金支出－火災保險', category: '費用', dc: 'D' },
+    { code: '5122', name: '佣金支出－強制汽車責任保險', category: '費用', dc: 'D' },
+    { code: '5123', name: '佣金支出－任意汽車保險', category: '費用', dc: 'D' },
+    { code: '5124', name: '佣金支出－旅行平安保險', category: '費用', dc: 'D' },
   ],
-  map: { AR: '1151', BANK: '1113', TAX: '2131', CLAIM_AP: '2141' },
+  map: { AR: '1151', BANK: '1113', TAX: '2131', TAX_EXP: '5191', CLAIM_AP: '2141', COMM_AP: '2151', WHT: '2171' },
   premium: {
     PF: { label: '住宅火災保險', revenue_code: '4111', tax_rate: 0.05 },
     CC: { label: '強制汽車責任保險', revenue_code: '4121', tax_rate: 0 },
@@ -191,6 +206,8 @@ const VTYPES = {
   RECEIPT: { kind: '收入傳票', label: '收費沖銷' },
   CLAIM: { kind: '轉帳傳票', label: '理賠結案' },
   PAYMENT: { kind: '支出傳票', label: '理賠付款' },
+  COMMIT: { kind: '轉帳傳票', label: '佣金立帳' },
+  CPAY: { kind: '支出傳票', label: '佣金付款' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 
@@ -198,19 +215,24 @@ const prefixOf = (policyNo) => (String(policyNo).match(/^[A-Z]+/) || [''])[0];
 const roc = (iso) => { const [y, m, d] = String(iso).slice(0, 10).split('-'); return `${Number(y) - 1911}${m}${d}`; };
 const amountOf = (row) => Math.round(Number(row.mprem_nt) || Number(row.mprem) || 0);
 
-/** 保費內含營業稅：稅額 = 保費 × 稅率 ÷ (1 + 稅率)，四捨五入到元 */
-function splitTax(premium, rate) {
+/** 營業稅外加（公司負擔）：稅額 = 保費 × 稅率，四捨五入到元 */
+function taxOf(premium, rate) {
   const r = Number(rate) || 0;
-  const tax = r > 0 ? Math.round((premium * r) / (1 + r)) : 0;
-  return { tax, net: premium - tax };
+  return r > 0 ? Math.round(premium * r) : 0;
 }
+
+/** 依正負放借方或貸方 */
+const sideLine = (code, amt, ipolicy1, memo, debitWhenPositive) => {
+  const dr = debitWhenPositive ? amt > 0 : amt < 0;
+  return { account_code: code, dr: dr ? Math.abs(amt) : 0, cr: dr ? 0 : Math.abs(amt), ipolicy1, memo };
+};
 
 /**
  * 由待開立的帳款組出傳票（純計算，不寫 DB）
  * issueRows：尚未開立「出單立帳」的帳款；receiptRows：尚未開立「收費沖銷」的帳款
  * 回傳 { vouchers: [{ vtype, vkind, vdate, summary, lines, ledgerIds, totalDr, totalCr }], skipped: [{ ipolicy1, vtype, reason }] }
  */
-function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows = []) {
+function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows = [], { commitRows = [], cpayRows = [] } = {}) {
   const skipped = [];
   const vouchers = [];
   const name = (code) => (gl.accounts.find((a) => a.code === code) || {}).name || code;
@@ -236,26 +258,29 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
   for (const [day, rows] of byDay(issueRows, 'dplyend')) {
     const debits = [];
     const credits = new Map(); // 科目 → 金額
+    let taxTotal = 0;
     const ids = [];
     for (const r of rows) {
       const amt = amountOf(r);
       const pm = gl.premium[prefixOf(r.ipolicy1)];
       if (!pm) { skipped.push({ ipolicy1: r.ipolicy1, vtype: 'ISSUE', reason: `保單字軌 ${prefixOf(r.ipolicy1) || '(無)'} 未設定收入科目（gl_premium_map）` }); continue; }
       if (amt <= 0) { skipped.push({ ipolicy1: r.ipolicy1, vtype: 'ISSUE', reason: '保費為 0' }); continue; }
-      const { tax, net } = splitTax(amt, pm.tax_rate);
       debits.push({ account_code: gl.map.AR, dr: amt, cr: 0, ipolicy1: r.ipolicy1, memo: `${pm.label} ${r.nassured || ''}`.trim() });
-      credits.set(pm.revenue_code, (credits.get(pm.revenue_code) || 0) + net);
-      if (tax) credits.set(gl.map.TAX, (credits.get(gl.map.TAX) || 0) + tax);
+      credits.set(pm.revenue_code, (credits.get(pm.revenue_code) || 0) + amt);
+      taxTotal += taxOf(amt, pm.tax_rate);
       ids.push(r.id);
     }
     if (!ids.length) continue;
-    const creditLines = [...credits.entries()]
-      .sort(([a], [b]) => (a === gl.map.TAX) - (b === gl.map.TAX) || a.localeCompare(b))
-      .map(([code, amt]) => ({ account_code: code, dr: 0, cr: amt, ipolicy1: '', memo: code === gl.map.TAX ? '保費內含營業稅' : '保費收入' }));
+    const creditLines = [...credits.entries()].sort(([a], [b]) => a.localeCompare(b))
+      .map(([code, amt]) => ({ account_code: code, dr: 0, cr: amt, ipolicy1: '', memo: '保費收入' }));
+    const taxLines = taxTotal ? [
+      { account_code: gl.map.TAX_EXP || '5191', dr: taxTotal, cr: 0, ipolicy1: '', memo: '營業稅（保費外加）' },
+      { account_code: gl.map.TAX, dr: 0, cr: taxTotal, ipolicy1: '', memo: '應付營業稅' },
+    ] : [];
     finish({
       vtype: 'ISSUE', vkind: VTYPES.ISSUE.kind, vdate: day,
       summary: `${roc(day)} 出單立帳 ${ids.length} 筆`,
-      lines: [...debits, ...creditLines], ledgerIds: ids,
+      lines: [...debits, ...creditLines, ...taxLines], ledgerIds: ids,
     });
   }
 
@@ -348,10 +373,72 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
     });
   }
 
-  // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案 → 理賠付款
-  const ORDER = { ISSUE: 0, RECEIPT: 1, CLAIM: 2, PAYMENT: 3 };
+  // 佣金立帳：借 佣金支出（依險類）／貸 應付佣金（依受款人）
+  const commAp = gl.map.COMM_AP || '2151';
+  for (const [day, rows] of byDay(commitRows, 'dplyend')) {
+    const debits = new Map();
+    const credits = new Map(); // 受款人 → { amt, name }
+    const ids = [];
+    for (const r of rows) {
+      const policy = String(r.ipolicy1).trim();
+      const amt = Math.round(Number(r.mcommit_nt));
+      const dtl = r.details || [];
+      const bad = dtl.find((d) => !gl.accounts.some((a) => a.code === String(d.insure_kind).trim()));
+      if (!amt) { skipped.push({ ipolicy1: policy, vtype: 'COMMIT', reason: '佣金為 0' }); continue; }
+      if (!dtl.length) { skipped.push({ ipolicy1: policy, vtype: 'COMMIT', reason: '沒有佣金明細' }); continue; }
+      if (bad) { skipped.push({ ipolicy1: policy, vtype: 'COMMIT', reason: `險類 ${String(bad.insure_kind).trim()} 不是會計科目（gl_accounts）` }); continue; }
+      if (dtl.reduce((t, d) => t + Math.round(Number(d.mcommit_nt)), 0) !== amt) { skipped.push({ ipolicy1: policy, vtype: 'COMMIT', reason: '佣金明細合計與主檔不符' }); continue; }
+      for (const d of dtl) {
+        const code = String(d.insure_kind).trim();
+        debits.set(code, (debits.get(code) || 0) + Math.round(Number(d.mcommit_nt)));
+      }
+      const payee = String(r.agent_type === 'B' ? r.ibroker : r.iofficer).trim();
+      const c = credits.get(payee) || { amt: 0, n: 0, label: r.agent_type === 'B' ? '保經' : '公司業代' };
+      c.amt += amt; c.n += 1;
+      credits.set(payee, c);
+      ids.push(r.id);
+    }
+    if (!ids.length) continue;
+    const lines = [
+      ...[...debits.entries()].sort(([a], [b]) => a.localeCompare(b)).filter(([, a]) => a).map(([code, a]) => sideLine(code, a, '', '佣金支出', true)),
+      ...[...credits.entries()].sort(([a], [b]) => a.localeCompare(b)).filter(([, c]) => c.amt)
+        .map(([payee, c]) => sideLine(commAp, c.amt, payee, `應付佣金 ${c.label} ${payee}（${c.n} 筆）`, false)),
+    ];
+    finish({ vtype: 'COMMIT', vkind: VTYPES.COMMIT.kind, vdate: day, summary: `${roc(day)} 佣金立帳 ${ids.length} 筆`, lines, ledgerIds: ids });
+  }
+
+  // 佣金付款：借 應付佣金（依受款人）／貸 銀行存款（實付）、代扣稅款
+  for (const [day, rows] of byDay(cpayRows, 'pay_date')) {
+    const debits = [];
+    const ids = [];
+    const txns = [];
+    let net = 0;
+    let wht = 0;
+    for (const r of rows) {
+      const gross = Math.round(Number(r.commit_amt));
+      const w = Math.round(Number(r.withhold_amt) || 0);
+      if (!(gross > 0) || gross - w < 0) { skipped.push({ ipolicy1: r.stmt_no, vtype: 'CPAY', reason: '對帳單金額錯誤' }); continue; }
+      debits.push({ account_code: commAp, dr: gross, cr: 0, ipolicy1: String(r.payee_code).trim(),
+        memo: `佣金付款 ${String(r.stmt_no).trim()} ${String(r.payee_name || '').trim()}`.trim() });
+      net += gross - w;
+      wht += w;
+      ids.push(r.id);
+      if (r.bank_txn_id) txns.push({ bank_txn_id: r.bank_txn_id });
+    }
+    if (!ids.length) continue;
+    finish({
+      vtype: 'CPAY', vkind: VTYPES.CPAY.kind, vdate: day, summary: `${roc(day)} 佣金付款 ${ids.length} 筆`,
+      lines: [...debits,
+        ...(net ? [{ account_code: gl.map.BANK, dr: 0, cr: net, ipolicy1: '', memo: '佣金付款' }] : []),
+        ...(wht ? [{ account_code: gl.map.WHT || '2171', dr: 0, cr: wht, ipolicy1: '', memo: '代扣稅款' }] : [])],
+      ledgerIds: ids, bankTxns: txns,
+    });
+  }
+
+  // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案 → 理賠付款 → 佣金立帳 → 佣金付款
+  const ORDER = { ISSUE: 0, RECEIPT: 1, CLAIM: 2, PAYMENT: 3, COMMIT: 4, CPAY: 5 };
   vouchers.sort((a, b) => a.vdate.localeCompare(b.vdate) || ORDER[a.vtype] - ORDER[b.vtype]);
   return { vouchers, skipped };
 }
 
-module.exports = { VOUCHER_SCHEMA, DEFAULT_GL, VTYPES, prefixOf, splitTax, buildVouchers };
+module.exports = { VOUCHER_SCHEMA, DEFAULT_GL, VTYPES, prefixOf, taxOf, buildVouchers };

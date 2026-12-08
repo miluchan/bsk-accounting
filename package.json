@@ -1,12 +1,12 @@
 {
   "name": "bsk-accounting",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "藍天產險 財會系統（傳票、過帳、月結、科目餘額表、子帳）— Vercel + Neon PostgreSQL",
   "private": true,
   "scripts": {
     "dev": "node server.js",
     "test": "node --test test/voucher.test.js test/handlers.test.js",
-    "test:db": "NODE_PATH=test/support/node_modules node --test --test-concurrency=1 test/db.integration.test.js test/db.payment.test.js test/db.commission.test.js"
+    "test:db": "NODE_PATH=test/support/node_modules node --test --test-concurrency=1 test/db.integration.test.js test/db.payment.test.js test/db.commission.test.js test/db.stmt.test.js"
   },
   "engines": { "node": "22.x" },
   "dependencies": { "pg": "^8.13.0" }

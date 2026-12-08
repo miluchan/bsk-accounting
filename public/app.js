@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -57,6 +57,8 @@
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
+    if (b.dataset.tab === 'broker') loadBrokers().catch((e) => toast(e.message, true));
+    if (b.dataset.tab === 'stmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadStmts().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'comm' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRates().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'pay' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadPayable().catch((e) => toast(e.message, true)); loadPayments().catch((e) => toast(e.message, true)); }
   }));
@@ -330,7 +332,7 @@
       <div class="bar">${edit
         ? `<label>生效日 <input id="reEff" class="d7" maxlength="7" inputmode="numeric" value="${roc(v.eff_date)}"></label><label>說明 <input id="reNote" maxlength="100" size="40" value="${esc(v.note)}"></label>`
         : `<span>生效日 <b>${rocShow(v.eff_date)}</b></span><span>${esc(v.note)}</span>`}</div>
-      <datalist id="bkList">${d.brokers.map((b) => `<option value="${esc(b)}">`).join('')}</datalist>
+      <datalist id="bkList">${d.brokers.map((b) => `<option value="${esc(b.code)}">${esc(b.name)}</option>`).join('')}</datalist>
       <div class="wrap"><table class="t grid"><thead><tr><th>身分別</th><th>保經代號</th><th>險種</th><th>計算方式</th><th class="n">佣金率</th><th class="n">定額（每張）</th>${edit ? '<th></th>' : ''}</tr></thead>
         <tbody id="reBody">${rows.map((r) => rateRowHtml(r, edit, d)).join('')}</tbody></table></div>
       ${edit ? `<div class="form-actions" style="justify-content:space-between">
@@ -403,13 +405,39 @@
     if (!d.rows.length) { $('cmOut').innerHTML = head + empty('查無佣金帳款'); return; }
     $('cmOut').innerHTML = head + `<p class="hint">最多顯示 500 筆。計佣保費＝未稅保費。</p><div class="wrap"><table class="t"><thead><tr><th>保單號碼</th><th>出單日</th><th>被保險人</th><th>身分別</th><th>業代</th><th>保經</th>
       <th class="n">保費</th><th class="n">計佣保費</th><th>險類（佣金科目）</th><th class="n">佣金率</th><th class="n">佣金</th><th>收支</th><th>收費日</th><th>版本</th></tr></thead><tbody>
-      ${d.rows.map((r) => `<tr><td class="mono">${esc(r.ipolicy1)}</td><td>${rocShow(r.dplyend)}</td><td>${esc(r.nassured || '')}</td><td>${AGENT[r.agent_type] || ''}</td>
+      ${d.rows.map((r) => `<tr><td class="mono"><a href="#" class="cmOpen" data-id="${r.id}">${esc(r.ipolicy1)}</a></td><td>${rocShow(r.dplyend)}</td><td>${esc(r.nassured || '')}</td><td>${AGENT[r.agent_type] || ''}</td>
         <td class="mono">${esc(r.iofficer)}</td><td class="mono">${esc(r.ibroker)}</td><td class="n">${num(r.mprem_nt)}</td><td class="n">${num(Math.round(r.mpremium))}</td>
         <td>${r.details.map((x) => `${esc(x.insure_kind)} ${esc(x.name || '')}`).join('<br>')}</td>
         <td class="n">${r.details.map((x) => (x.calc === 'F' ? '定額' : `${+(Number(x.pcommit) * 100).toFixed(2)}%`)).join('<br>')}</td>
         <td class="n money"><b>${num(r.mcommit_nt)}</b></td><td>${tag(CSTAT[r.fstatus] || r.fstatus)}</td><td>${rocShow(r.drcv)}</td><td class="mono">${esc(r.ver_no)}</td></tr>`).join('')}
       </tbody></table></div>`;
   });
+  // 佣金帳款明細（比照帳款檔：全部欄位）
+  const COMMIT_LABEL = {
+    ipolicy1: '1 保單號碼 1', ipolicy2: '2 保單號碼 2', iendorse: '3 批單號碼', iofficer: '4 經辦人', ibroker: '5 經紀人', icard: '6 保卡號碼',
+    insure_type: '7 險別', ircv: '8 收費單號', drcv: '9 收費日', icur: '10 幣別', mcover: '11 保額', mpremium: '12 保費（計佣）', mcommit: '13 佣金',
+    magent: '14 代理費', mdeal: '15 手續費', ptax: '16 代扣稅款', fbig_rcv: '17 大宗件否', igroup: '18 彙計單號', dgroup: '19 彙計日', ipay: '20 支付單號',
+    dpay: '21 支付日', dplyend: '22 出單日', ftype: '23 保單型態', iacc: '24 立帳傳票', dacc: '25 立帳日期', mcommit_nt: '26 台幣佣金',
+    magent_nt: '27 台幣代理費', mdeal_nt: '28 台幣手續費', fstatus: '29 收支註記', voucher: '30 彙計製票號碼', sys_source: '31 系統來源別',
+    ibig_sales: '32 車商營業員代號', irelative: '33 車險關連保單號', id: '序號', ledger_id: '帳款 id', agent_type: '身分別', ver_no: '佣金率版本', created_at: '建立時間',
+  };
+  $('cmOut').addEventListener('click', async (e) => {
+    if (!e.target.classList.contains('cmOpen')) return;
+    e.preventDefault();
+    try {
+      const r = await get('commit', { id: e.target.dataset.id });
+      const show = (k, v) => (k === 'fstatus' ? `${v} ${CSTAT[v] || ''}` : k === 'agent_type' ? `${v} ${AGENT[v] || ''}`
+        : ['drcv', 'dgroup', 'dpay', 'dplyend', 'dacc'].includes(k) ? rocShow(v) : k === 'created_at' ? String(v || '').slice(0, 16).replace('T', ' ') : v);
+      modal(`佣金帳款 ${r.ipolicy1}`, `<div class="kv">${Object.entries(COMMIT_LABEL).map(([k, l]) => `<div><span>${esc(l)}</span>${esc(show(k, r[k]) ?? '')}</div>`).join('')}</div>
+        <h4 style="margin:8px 0">佣金明細檔（依險類）</h4>
+        <div class="wrap"><table class="t"><thead><tr><th>險類（佣金科目）</th><th>計算</th><th class="n">佣金率</th><th class="n">計佣保費</th><th class="n">佣金</th><th class="n">台幣佣金</th><th>經辦人</th><th>經紀人</th></tr></thead><tbody>
+        ${r.details.map((x) => `<tr><td>${esc(x.insure_kind)} ${esc(x.account_name || '')}</td><td>${x.calc === 'F' ? '定額' : '比率'}</td>
+          <td class="n">${x.calc === 'F' ? '' : `${+(Number(x.pcommit) * 100).toFixed(2)}%`}</td><td class="n">${num(Math.round(x.mpremium))}</td>
+          <td class="n">${esc(x.mcommit)}</td><td class="n money">${num(x.mcommit_nt)}</td><td class="mono">${esc(x.iofficer)}</td><td class="mono">${esc(x.ibroker)}</td></tr>`).join('')}
+        </tbody></table></div>`, true);
+    } catch (err) { toast(err.message, true); }
+  });
+
   $('btnCommitsCsv').onclick = () => {
     if (!cmData) return toast('請先查詢', true);
     csv(`佣金帳款_${$('cmFrom').value}_${$('cmTo').value}.csv`, [['保單號碼', '出單日', '被保險人', '身分別', '業代', '保經', '保費', '計佣保費', '險類', '計算方式', '佣金率', '佣金', '收支', '收費單號', '收費日', '版本'],
@@ -417,6 +445,215 @@
         return [r.ipolicy1, roc(r.dplyend), r.nassured, AGENT[r.agent_type], r.iofficer, r.ibroker, r.mprem_nt, r.mpremium, x.insure_kind, x.calc === 'F' ? '定額' : '比率',
           x.calc === 'F' ? '' : `${+(Number(x.pcommit) * 100).toFixed(2)}%`, r.mcommit_nt, CSTAT[r.fstatus], r.ircv, roc(r.drcv || ''), r.ver_no]; })]);
   };
+
+  // ═════════ 佣金對帳單 ═════════
+  $('stFrom').value = roc(monthStart); $('stTo').value = roc(today);
+  $('slFrom').value = roc(monthStart); $('slTo').value = roc(today); $('slPayDate').value = roc(today);
+  let stPrev = null;
+  $('btnStPreview').onclick = (e) => busy(e.target, async () => {
+    stPrev = await get('stmtpreview', { agent: $('stAgent').value, from: $('stFrom').value, to: $('stTo').value });
+    const d = stPrev;
+    const warn = d.no_voucher ? `<div class="msg err">期間內另有 ${d.no_voucher} 筆已收費佣金（${num(d.no_voucher_amt)}）還沒開佣金立帳傳票，不會列入；請先到「傳票開立」開立。</div>` : '';
+    if (!d.list.length) { $('stPrevOut').innerHTML = warn + empty('沒有可彙計的佣金'); return; }
+    const b = d.agent_type === 'B';
+    $('stPrevOut').innerHTML = warn + `<div class="wrap"><table class="t"><thead><tr><th class="c"><input type="checkbox" id="stAll" checked aria-label="全選"></th>
+      <th>受款人代號</th><th>名稱</th><th class="n">筆數</th><th>收費日</th><th class="n">佣金</th>${b ? '<th>匯款帳戶</th>' : ''}<th>說明</th></tr></thead><tbody>
+      ${d.list.map((x) => `<tr><td class="c">${x.ok ? `<input type="checkbox" class="stSel" value="${esc(x.payee_code)}" checked>` : ''}</td>
+        <td class="mono">${esc(x.payee_code)}</td><td>${esc(x.payee_name)}</td><td class="n">${x.cnt}</td><td>${rocShow(x.dmin)}～${rocShow(x.dmax)}</td>
+        <td class="n money"><b>${num(x.amount)}</b></td>${b ? `<td class="mono">${esc(x.bank) || '<span class="bad">未設定</span>'}</td>` : ''}<td>${x.note ? `<span class="bad">${esc(x.note)}</span>` : ''}</td></tr>`).join('')}
+      </tbody><tfoot><tr><td></td><td colspan="2">合計</td><td class="n">${d.list.reduce((t, x) => t + x.cnt, 0)}</td><td></td><td class="n">${num(d.list.reduce((t, x) => t + x.amount, 0))}</td><td colspan="${b ? 2 : 1}"></td></tr></tfoot></table></div>`;
+    $('stAll').onchange = (ev) => document.querySelectorAll('.stSel').forEach((c) => { c.checked = ev.target.checked; });
+  });
+  $('btnStCreate').onclick = (e) => busy(e.target, async () => {
+    if (!stPrev) return toast('請先預覽', true);
+    const payees = [...document.querySelectorAll('.stSel:checked')].map((c) => c.value);
+    if (!payees.length) return toast('請勾選受款人', true);
+    if (!confirm(`產製 ${payees.length} 張${stPrev.agent_type === 'B' ? '保經' : '公司業代'}對帳單（收費日 ${$('stFrom').value}～${$('stTo').value}）？`)) return;
+    const r = await post({ op: 'stmtcreate', agent: stPrev.agent_type, from: $('stFrom').value, to: $('stTo').value, payees });
+    toast(`已產製 ${r.created.length} 張對帳單${r.skipped.length ? `，略過 ${r.skipped.length}` : ''}`, r.skipped.length > 0);
+    stPrev = null; $('stPrevOut').innerHTML = '';
+    $('slStatus').value = '已彙計';
+    await loadStmts();
+  });
+
+  let stRows = [];
+  async function loadStmts() {
+    stRows = await get('stmts', { from: $('slFrom').value, to: $('slTo').value, agent: $('slAgent').value, status: $('slStatus').value });
+    if (!stRows.length) { $('stListOut').innerHTML = empty('查無對帳單'); return; }
+    $('stListOut').innerHTML = `<div class="wrap"><table class="t"><thead><tr><th class="c"><input type="checkbox" id="slAll" aria-label="全選已確認"></th><th>對帳單號</th><th>身分別</th><th>受款人</th>
+      <th>收費日期間</th><th class="n">筆數</th><th class="n">佣金</th><th class="n">代扣</th><th class="n">實付</th><th>發票</th><th>狀態</th><th>付款日／傳票</th><th></th></tr></thead><tbody>
+      ${stRows.map((r) => `<tr><td class="c">${r.status === '已確認' ? `<input type="checkbox" class="slSel" value="${r.id}">` : ''}</td>
+        <td class="mono"><a href="#" class="slOpen" data-id="${r.id}">${esc(r.stmt_no)}</a></td><td>${AGENT[r.agent_type]}</td>
+        <td><span class="mono">${esc(r.payee_code)}</span> ${esc(r.payee_name)}</td><td>${rocShow(r.period_from)}～${rocShow(r.period_to)}</td>
+        <td class="n">${r.cnt}</td><td class="n money">${num(r.commit_amt)}</td><td class="n">${nz(r.withhold_amt)}</td><td class="n money"><b>${num(r.net_amt)}</b></td>
+        <td class="mono">${esc(r.invoice_no)}${r.invoice_date ? `<br><small>${rocShow(r.invoice_date)}</small>` : ''}</td>
+        <td>${tag(r.status)}${r.void_reason ? `<br><small>${esc(r.void_reason)}</small>` : ''}</td>
+        <td>${rocShow(r.pay_date)}${r.voucher_no ? `<br><a href="#" class="slV mono" data-no="${esc(r.voucher_no)}">${esc(r.voucher_no)}</a>` : r.status === '已付款' ? '<br><small>待開傳票</small>' : ''}</td>
+        <td style="white-space:nowrap">
+          ${['已彙計', '已確認'].includes(r.status) ? `<button class="small primary slCfm" data-id="${r.id}">確認</button> <button class="small danger slVoid" data-id="${r.id}" data-no="${esc(r.stmt_no)}">作廢</button>` : ''}
+          ${r.status === '已付款' && !r.voucher_no ? `<button class="small danger slUnpay" data-id="${r.id}" data-no="${esc(r.stmt_no)}">取消付款</button>` : ''}
+        </td></tr>`).join('')}</tbody></table></div>`;
+    $('slAll').onchange = (ev) => document.querySelectorAll('.slSel').forEach((c) => { c.checked = ev.target.checked; });
+  }
+  $('btnStList').onclick = (e) => busy(e.target, loadStmts);
+  $('btnStPay').onclick = (e) => busy(e.target, async () => {
+    const ids = [...document.querySelectorAll('.slSel:checked')].map((c) => Number(c.value));
+    if (!ids.length) return toast('請勾選「已確認」的對帳單', true);
+    if (!confirm(`付款 ${ids.length} 張對帳單，付款日 ${$('slPayDate').value}？會立銀行存款支出。`)) return;
+    const r = await post({ op: 'stmtpay', ids, pay_date: $('slPayDate').value });
+    toast(`已付款 ${r.paid.length} 張${r.skipped.length ? `，略過 ${r.skipped.length} 張（${r.skipped.map((x) => `${x.stmt_no} ${x.reason}`).join('；')}）` : ''}`, r.skipped.length > 0);
+    await loadStmts();
+  });
+  function stmtHtml(d) {
+    const p = d.payee || {};
+    return `<div class="stmt-print">
+      <h2 style="text-align:center;margin:0 0 4px">藍天產物保險股份有限公司</h2>
+      <h3 style="text-align:center;margin:0 0 12px">${d.agent_type === 'B' ? '保經佣金對帳單' : '業務員佣金明細表'}</h3>
+      <div class="kv">
+        <div><span>對帳單號</span><b>${esc(d.stmt_no)}</b></div><div><span>收費日期間</span>${rocShow(d.period_from)}～${rocShow(d.period_to)}</div>
+        <div><span>受款人</span>${esc(d.payee_code)} ${esc(d.payee_name)}</div>
+        ${d.agent_type === 'B' ? `<div><span>統一編號</span>${esc(p.tax_id || '')}</div><div><span>負責人</span>${esc(p.owner || '')}</div><div><span>電話</span>${esc(p.phone || '')}</div>` : ''}
+        <div><span>產製日</span>${rocShow(String(d.created_at).slice(0, 10))}</div><div><span>狀態</span>${esc(d.status)}</div>
+      </div>
+      <table class="t"><thead><tr><th>#</th><th>保單號碼</th><th>被保險人</th><th>出單日</th><th>收費日</th>${d.agent_type === 'B' ? '<th>業代</th>' : ''}<th>險類／佣金率</th><th class="n">保費</th><th class="n">佣金</th></tr></thead><tbody>
+        ${d.items.map((x, i) => `<tr><td>${i + 1}</td><td class="mono">${esc(x.ipolicy1)}</td><td>${esc(x.nassured || '')}</td><td>${rocShow(x.dplyend)}</td><td>${rocShow(x.drcv)}</td>
+          ${d.agent_type === 'B' ? `<td class="mono">${esc(x.iofficer)}</td>` : ''}<td><small>${esc(x.kinds || '')}</small></td><td class="n">${num(Math.round(x.mpremium))}</td><td class="n">${num(x.mcommit_nt)}</td></tr>`).join('')}
+      </tbody><tfoot>
+        <tr><td colspan="${d.agent_type === 'B' ? 8 : 7}">佣金合計（${d.cnt} 筆）</td><td class="n">${num(d.commit_amt)}</td></tr>
+        ${Number(d.withhold_amt) ? `<tr><td colspan="${d.agent_type === 'B' ? 8 : 7}">代扣稅款</td><td class="n">-${num(d.withhold_amt)}</td></tr>` : ''}
+        <tr><td colspan="${d.agent_type === 'B' ? 8 : 7}">實付金額</td><td class="n">${num(d.net_amt)}</td></tr></tfoot></table>
+      ${d.agent_type === 'B' ? `<p style="margin-top:10px">請依佣金合計開立統一發票（抬頭：藍天產物保險股份有限公司）。${d.invoice_no ? `已收發票：${esc(d.invoice_no)}（${rocShow(d.invoice_date)}）` : ''}</p>` : ''}
+      <p>匯款帳戶：${esc(d.payee_bank || '')} ${esc(d.payee_account || '')}</p></div>`;
+  }
+  function printHtml(title, inner) {
+    const w = window.open('', '_blank');
+    if (!w) return toast('瀏覽器擋住彈出視窗，請允許後再試', true);
+    w.document.write(`<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>${esc(title)}</title><link rel="stylesheet" href="/style.css">
+      <style>body{background:#fff;padding:20px}.t th{position:static}</style></head><body>${inner}<script>setTimeout(()=>print(),300)<\/script></body></html>`);
+    w.document.close();
+  }
+  $('stListOut').addEventListener('click', async (e) => {
+    const t = e.target;
+    const id = Number(t.dataset.id);
+    if (t.classList.contains('slV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (t.classList.contains('slOpen')) {
+      e.preventDefault();
+      try {
+        const d = await get('stmt', { id });
+        modal(`對帳單 ${d.stmt_no}`, stmtHtml(d) + `<div class="form-actions"><button type="button" id="slPrint" class="primary">列印</button><button type="button" id="slCsv">匯出 CSV</button></div>`, true);
+        $('slPrint').onclick = () => printHtml(`對帳單 ${d.stmt_no}`, stmtHtml(d));
+        $('slCsv').onclick = () => csv(`對帳單_${d.stmt_no}.csv`, [['保單號碼', '被保險人', '出單日', '收費日', '業代', '險類／佣金率', '保費', '佣金'],
+          ...d.items.map((x) => [x.ipolicy1, x.nassured, roc(x.dplyend), roc(x.drcv || ''), x.iofficer, x.kinds, Math.round(x.mpremium), x.mcommit_nt]),
+          ['佣金合計', '', '', '', '', '', '', d.commit_amt], ['代扣稅款', '', '', '', '', '', '', d.withhold_amt], ['實付', '', '', '', '', '', '', d.net_amt]]);
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
+    if (t.classList.contains('slCfm')) {
+      const r = stRows.find((x) => x.id === id);
+      let bank = { bank: r.payee_bank, acct: r.payee_account };
+      modal(`確認對帳單 ${r.stmt_no}`, `<div class="kv"><div><span>受款人</span>${esc(r.payee_code)} ${esc(r.payee_name)}</div><div><span>佣金合計</span><b>${num(r.commit_amt)}</b></div></div>
+        <div class="form">
+          ${r.agent_type === 'B' ? `<label class="r" for="cfInv">發票號碼</label><input id="cfInv" maxlength="10" value="${esc(r.invoice_no)}" placeholder="AB12345678">
+          <label class="r" for="cfInvD">發票日期</label><input id="cfInvD" class="d7" maxlength="7" inputmode="numeric" value="${r.invoice_date ? roc(r.invoice_date) : ''}">`
+          : `<label class="r" for="cfWht">代扣稅款</label><input id="cfWht" inputmode="numeric" value="${Number(r.withhold_amt) || 0}">`}
+          <label class="r">付款方式</label><div class="radios">
+            <label><input type="radio" name="cfCond" value="3"${r.pay_cond === '3' ? ' checked' : ''}> 匯款</label><label><input type="radio" name="cfCond" value="2"${r.pay_cond === '2' ? ' checked' : ''}> 開票</label><label><input type="radio" name="cfCond" value="1"${r.pay_cond === '1' ? ' checked' : ''}> 現金</label></div>
+          <label class="r cf3" for="cfBank">受款銀行代碼</label><input class="cf3" id="cfBank" maxlength="7" inputmode="numeric" value="${esc(bank.bank)}">
+          <label class="r cf3" for="cfAcct">受款帳號</label><input class="cf3" id="cfAcct" maxlength="20" inputmode="numeric" value="${esc(bank.acct)}">
+          <label class="r" for="cfMemo">備註</label><input id="cfMemo" maxlength="100" value="${esc(r.memo)}">
+        </div>
+        <p class="hint">${r.agent_type === 'B' ? '保經需收到發票才能確認付款。' : '公司業代為員工，扣繳依薪資扣繳規定填寫（貸 代扣稅款）。'}</p>
+        <div class="form-actions"><button type="button" id="cfCancel">取消</button><button type="button" id="cfOk" class="primary">確認</button></div>`);
+      const sync = () => { const c = document.querySelector('input[name=cfCond]:checked').value; document.querySelectorAll('.cf3').forEach((x) => x.classList.toggle('hidden', c !== '3')); };
+      document.querySelectorAll('input[name=cfCond]').forEach((x) => x.addEventListener('change', sync)); sync();
+      $('cfCancel').onclick = () => $('modal').classList.add('hidden');
+      $('cfOk').onclick = (ev) => busy(ev.target, async () => {
+        const res = await post({ op: 'stmtconfirm', id, invoice_no: $('cfInv') ? $('cfInv').value : '', invoice_date: $('cfInvD') ? $('cfInvD').value : '',
+          withhold_amt: $('cfWht') ? Number(String($('cfWht').value).replace(/,/g, '')) : 0, pay_cond: document.querySelector('input[name=cfCond]:checked').value,
+          payee_bank: $('cfBank').value, payee_account: $('cfAcct').value, memo: $('cfMemo').value });
+        $('modal').classList.add('hidden');
+        toast(`${res.stmt_no} 已確認，實付 ${num(res.net_amt)}`);
+        await loadStmts();
+      });
+      return;
+    }
+    if (t.classList.contains('slVoid')) {
+      const reason = prompt(`作廢對帳單 ${t.dataset.no}\n佣金會放回「已收費（可付）」。請輸入作廢原因：`);
+      if (!reason || !reason.trim()) return;
+      return busy(t, async () => { await post({ op: 'stmtvoid', id, reason }); toast(`${t.dataset.no} 已作廢`); await loadStmts(); });
+    }
+    if (t.classList.contains('slUnpay')) {
+      if (!confirm(`取消 ${t.dataset.no} 的付款？會刪除銀行存款支出，對帳單回到「已確認」。`)) return;
+      return busy(t, async () => { await post({ op: 'stmtunpay', id }); toast(`${t.dataset.no} 已取消付款`); await loadStmts(); });
+    }
+  });
+
+  // ═════════ 保經資料 ═════════
+  let bkData = null;
+  async function loadBrokers() {
+    bkData = await get('brokers');
+    const d = bkData;
+    $('bkOut').innerHTML = d.brokers.length ? `<div class="wrap"><table class="t"><thead><tr><th>保經代號</th><th>類別</th><th>公司名稱</th><th>統編</th><th>負責人</th><th>電話</th><th>匯款帳戶</th><th class="n">業代</th><th>狀態</th><th></th></tr></thead><tbody>
+      ${d.brokers.map((b) => `<tr><td class="mono"><b>${esc(b.ibroker)}</b></td><td>${b.ibroker[0] === 'B' ? '保險經紀人' : '保險代理人'}</td><td>${esc(b.name)}</td><td class="mono">${esc(b.tax_id)}</td>
+        <td>${esc(b.owner)}</td><td>${esc(b.phone)}</td><td class="mono">${esc(b.bank_code)} ${esc(b.account_no)}${b.account_name ? `<br><small>${esc(b.account_name)}</small>` : ''}</td>
+        <td class="n">${b.agent_count}</td><td>${b.active ? '使用中' : '<span class="bad">停用</span>'}</td><td><button class="small bkEdit" data-code="${esc(b.ibroker)}">修改</button></td></tr>`).join('')}
+      </tbody></table></div>` : empty('尚未建立保經代號');
+    const name = Object.fromEntries(d.brokers.map((b) => [b.ibroker, b.name]));
+    $('agOut').innerHTML = (d.unmapped.length ? `<div class="msg err">下列保經業代登入代號還沒建保經業代檔（出單佣金會記在業代代號下）：${d.unmapped.map((u) => `<a href="#" class="agQuick mono" data-code="${esc(u.code)}" data-name="${esc(u.name)}">${esc(u.code)} ${esc(u.name)}</a>`).join('、')}</div>` : '')
+      + (d.agents.length ? `<div class="wrap"><table class="t"><thead><tr><th>業代代號</th><th>姓名</th><th>保經代號</th><th>保經公司</th><th>手機</th><th>email</th><th>狀態</th><th></th></tr></thead><tbody>
+      ${d.agents.map((a) => `<tr><td class="mono"><b>${esc(a.agent_code)}</b></td><td>${esc(a.name)}</td><td class="mono">${esc(a.ibroker)}</td><td>${esc(name[a.ibroker] || '')}</td>
+        <td class="mono">${esc(a.mobile)}</td><td>${esc(a.email)}</td><td>${a.active ? '使用中' : '<span class="bad">停用</span>'}</td><td><button class="small agEdit" data-code="${esc(a.agent_code)}">修改</button></td></tr>`).join('')}
+      </tbody></table></div>` : empty('尚未建立保經業代'));
+  }
+  $('btnBkReload').onclick = (e) => busy(e.target, loadBrokers);
+  function brokerForm(b) {
+    const isNew = !b;
+    b = b || { ibroker: '', name: '', tax_id: '', owner: '', phone: '', bank_code: '', account_no: '', account_name: '', active: true };
+    modal(isNew ? '新增保經公司' : `修改保經公司 ${b.ibroker}`, `<div class="form">
+      <label class="r" for="bfCode">保經代號</label><input id="bfCode" maxlength="4" value="${esc(b.ibroker)}" placeholder="B001／A001"${isNew ? '' : ' disabled'}>
+      <label class="r" for="bfName">公司名稱</label><input id="bfName" maxlength="60" value="${esc(b.name)}">
+      <label class="r" for="bfTax">統一編號</label><input id="bfTax" maxlength="8" inputmode="numeric" value="${esc(b.tax_id)}">
+      <label class="r" for="bfOwner">負責人</label><input id="bfOwner" maxlength="30" value="${esc(b.owner)}">
+      <label class="r" for="bfPhone">公司電話</label><input id="bfPhone" maxlength="20" value="${esc(b.phone)}">
+      <label class="r" for="bfBank">匯款銀行代碼</label><input id="bfBank" maxlength="7" inputmode="numeric" value="${esc(b.bank_code)}" placeholder="例 8120012（銀行＋分行）">
+      <label class="r" for="bfAcct">匯款帳號</label><input id="bfAcct" maxlength="20" inputmode="numeric" value="${esc(b.account_no)}">
+      <label class="r" for="bfAcctName">戶名</label><input id="bfAcctName" maxlength="60" value="${esc(b.account_name)}">
+      <label class="r">狀態</label><label><input type="checkbox" id="bfActive"${b.active ? ' checked' : ''}> 使用中</label>
+    </div><div class="form-actions"><button type="button" id="bfCancel">取消</button><button type="button" id="bfSave" class="primary">儲存</button></div>`);
+    $('bfCancel').onclick = () => $('modal').classList.add('hidden');
+    $('bfSave').onclick = (e) => busy(e.target, async () => {
+      await post({ op: 'brokersave', ibroker: $('bfCode').value, name: $('bfName').value, tax_id: $('bfTax').value, owner: $('bfOwner').value, phone: $('bfPhone').value,
+        bank_code: $('bfBank').value, account_no: $('bfAcct').value, account_name: $('bfAcctName').value, active: $('bfActive').checked });
+      $('modal').classList.add('hidden'); toast('保經公司已儲存'); await loadBrokers();
+    });
+  }
+  function agentForm(a, isNew) {
+    a = a || { agent_code: '', ibroker: '', name: '', mobile: '', email: '', active: true };
+    const opts = bkData.brokers.map((b) => `<option value="${esc(b.ibroker)}"${b.ibroker === a.ibroker ? ' selected' : ''}>${esc(b.ibroker)} ${esc(b.name)}</option>`).join('');
+    if (!opts) return toast('請先建立保經代號檔', true);
+    modal(isNew ? '新增保經業代' : `修改保經業代 ${a.agent_code}`, `<div class="form">
+      <label class="r" for="afCode">業代代號</label><input id="afCode" maxlength="10" value="${esc(a.agent_code)}" placeholder="保經業代登入代號"${isNew ? '' : ' disabled'}>
+      <label class="r" for="afBroker">保經代號</label><select id="afBroker">${opts}</select>
+      <label class="r" for="afName">姓名</label><input id="afName" maxlength="30" value="${esc(a.name)}">
+      <label class="r" for="afMobile">手機號碼</label><input id="afMobile" maxlength="10" inputmode="numeric" value="${esc(a.mobile)}" placeholder="09xxxxxxxx">
+      <label class="r" for="afEmail">email</label><input id="afEmail" maxlength="80" type="email" value="${esc(a.email)}">
+      <label class="r">狀態</label><label><input type="checkbox" id="afActive"${a.active ? ' checked' : ''}> 使用中</label>
+    </div><p class="hint">儲存後，這位業代尚未立帳、未彙計的佣金帳款會改記到所選保經代號。</p>
+    <div class="form-actions"><button type="button" id="afCancel">取消</button><button type="button" id="afSave" class="primary">儲存</button></div>`);
+    $('afCancel').onclick = () => $('modal').classList.add('hidden');
+    $('afSave').onclick = (e) => busy(e.target, async () => {
+      const r = await post({ op: 'agentsave', agent_code: $('afCode').value, ibroker: $('afBroker').value, name: $('afName').value,
+        mobile: $('afMobile').value, email: $('afEmail').value, active: $('afActive').checked });
+      $('modal').classList.add('hidden'); toast(`保經業代已儲存${r.synced ? `，${r.synced} 筆佣金改記到 ${$('afBroker').value}` : ''}`); await loadBrokers();
+    });
+  }
+  $('btnBkNew').onclick = () => brokerForm(null);
+  $('btnAgNew').onclick = () => (bkData ? agentForm(null, true) : toast('資料載入中', true));
+  $('bkOut').addEventListener('click', (e) => { if (e.target.classList.contains('bkEdit')) brokerForm(bkData.brokers.find((b) => b.ibroker === e.target.dataset.code)); });
+  $('agOut').addEventListener('click', (e) => {
+    if (e.target.classList.contains('agEdit')) return agentForm(bkData.agents.find((a) => a.agent_code === e.target.dataset.code), false);
+    if (e.target.classList.contains('agQuick')) { e.preventDefault(); agentForm({ agent_code: e.target.dataset.code, ibroker: '', name: e.target.dataset.name, mobile: '', email: '', active: true }, true); }
+  });
 
   // ═════════ 月結 ═════════
   $('pMonth').value = rocP(today.slice(0, 7));
@@ -482,34 +719,40 @@
   // ═════════ 子帳 ═════════
   $('sAsof').value = roc(today);
   let sData = null;
+  // 子帳欄位：AR 應收保費（依保單）、AP 應付保險賠款（依賠款）、CM 應付佣金（依受款人）
+  const SUBCOLS = {
+    AR: { name: '應收保費', base: '出單日', cols: [
+      ['保單號碼', (r) => r.ref, 'mono'], ['被保險人', (r) => r.nassured || ''], ['險別', (r) => r.insure_type || '', 'c'], ['出單日', (r) => r.base_date, '', rocShow],
+      ['保費', (r) => r.mprem_nt, 'n', num], ['收費', (r) => (r.frcvpay === 'P' ? '已收' : r.frcvpay === 'N' ? '未收' : '')]] },
+    AP: { name: '應付賠款', base: '結案日', cols: [
+      ['賠款號碼', (r) => r.ref, 'mono'], ['受理號碼', (r) => r.iclaim || '', 'mono'], ['保單號碼', (r) => r.ipolicy1 || '', 'mono'], ['結案日', (r) => r.base_date, '', rocShow]] },
+    CM: { name: '應付佣金', base: '最早出單日', cols: [
+      ['受款人代號', (r) => r.ref, 'mono'], ['名稱', (r) => r.payee_name || ''], ['身分別', (r) => ({ E: '公司業代', B: '保經' }[r.agent_type] || '')],
+      ['未收費（不可付）', (r) => r.unreceived, 'n', nz], ['已收費（可付）', (r) => r.payable, 'n', nz], ['已彙計', (r) => r.grouped, 'n', nz]] },
+  };
   $('btnSub').onclick = (e) => busy(e.target, async () => {
     sData = await get('sub', { kind: $('sKind').value, asof: $('sAsof').value });
     const d = sData;
-    const ar = d.kind === 'AR';
+    const cfg = SUBCOLS[d.kind];
     const order = ['0-30 天', '31-60 天', '61-90 天', '90 天以上'];
     const head = `<div class="summary">
       <div class="card"><small>${esc(d.account.code)} ${esc(d.account.name || '')}</small><b>${num(d.total)}</b><small>子帳合計（截至 ${rocShow(d.asof)}）</small></div>
       <div class="card"><small>總帳餘額</small><b>${num(d.gl_balance)}</b><small class="${d.reconciled ? 'ok' : 'bad'}">${d.reconciled ? '子帳＝總帳' : `差額 ${num(d.total - d.gl_balance)}`}</small></div>
       ${order.filter((k) => d.aging[k]).map((k) => `<div class="card"><small>${k}</small><b>${num(d.aging[k])}</b></div>`).join('')}</div>
-      <p class="hint">只含已過帳傳票。帳齡以${ar ? '出單日' : '結案日'}起算。</p>`;
+      <p class="hint">只含已過帳傳票。帳齡以${cfg.base}起算。${d.kind === 'CM' ? '應付佣金依受款人（保經代號／公司業代代號）；未收費、可付、已彙計為佣金帳款檔中已立帳未支付的金額。' : ''}</p>`;
     if (!d.items.length) { $('sOut').innerHTML = head + empty('沒有未沖銷的餘額'); return; }
     $('sOut').innerHTML = head + `<div class="wrap"><table class="t"><thead><tr>
-      ${ar ? '<th>保單號碼</th><th>被保險人</th><th class="c">險別</th><th>出單日</th><th class="n">保費</th><th>收費</th>'
-        : '<th>賠款號碼</th><th>受理號碼</th><th>保單號碼</th><th>結案日</th>'}
+      ${cfg.cols.map(([h, , c]) => `<th class="${c === 'n' ? 'n' : c === 'c' ? 'c' : ''}">${h}</th>`).join('')}
       <th class="n">餘額</th><th class="n">天數</th><th>帳齡</th></tr></thead><tbody>
-      ${d.items.map((r) => `<tr>${ar
-        ? `<td class="mono">${esc(r.ref)}</td><td>${esc(r.nassured || '')}</td><td class="c">${esc(r.insure_type || '')}</td><td>${rocShow(r.base_date)}</td><td class="n">${num(r.mprem_nt)}</td><td>${r.frcvpay === 'P' ? '已收' : r.frcvpay === 'N' ? '未收' : ''}</td>`
-        : `<td class="mono">${esc(r.ref)}</td><td class="mono">${esc(r.iclaim || '')}</td><td class="mono">${esc(r.ipolicy1 || '')}</td><td>${rocShow(r.base_date)}</td>`}
+      ${d.items.map((r) => `<tr>${cfg.cols.map(([, f, c, fmt]) => `<td class="${c || ''}">${fmt ? fmt(f(r)) : esc(f(r))}</td>`).join('')}
         <td class="n money">${num(r.balance)}</td><td class="n">${r.age_days ?? ''}</td><td>${esc(r.aging)}</td></tr>`).join('')}
-      </tbody><tfoot><tr><td colspan="${ar ? 6 : 4}">合計 ${d.items.length} 筆</td><td class="n">${num(d.total)}</td><td colspan="2"></td></tr></tfoot></table></div>`;
+      </tbody><tfoot><tr><td colspan="${cfg.cols.length}">合計 ${d.items.length} 筆</td><td class="n">${num(d.total)}</td><td colspan="2"></td></tr></tfoot></table></div>`;
   });
   $('btnSubCsv').onclick = () => {
     if (!sData) return toast('請先查詢', true);
-    const ar = sData.kind === 'AR';
-    csv(`子帳_${ar ? '應收保費' : '應付賠款'}_${roc(sData.asof)}.csv`, [
-      ar ? ['保單號碼', '被保險人', '險別', '出單日', '保費', '餘額', '天數', '帳齡'] : ['賠款號碼', '受理號碼', '保單號碼', '結案日', '餘額', '天數', '帳齡'],
-      ...sData.items.map((r) => (ar ? [r.ref, r.nassured, r.insure_type, roc(r.base_date), r.mprem_nt, r.balance, r.age_days, r.aging]
-        : [r.ref, r.iclaim, r.ipolicy1, roc(r.base_date), r.balance, r.age_days, r.aging]))]);
+    const cfg = SUBCOLS[sData.kind];
+    csv(`子帳_${cfg.name}_${roc(sData.asof)}.csv`, [[...cfg.cols.map(([h]) => h), '餘額', '天數', '帳齡'],
+      ...sData.items.map((r) => [...cfg.cols.map(([, f]) => f(r)), r.balance, r.age_days, r.aging])]);
   };
 
   // ═════════ 帳務查詢 ═════════
