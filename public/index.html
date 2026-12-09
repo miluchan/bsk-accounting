@@ -19,6 +19,7 @@
   <button role="tab" data-tab="create" class="on">傳票開立</button>
   <button role="tab" data-tab="vouchers">傳票管理</button>
   <button role="tab" data-tab="pay">理賠付款</button>
+  <button role="tab" data-tab="refund">退保費</button>
   <button role="tab" data-tab="comm">佣金</button>
   <button role="tab" data-tab="stmt">佣金對帳單</button>
   <button role="tab" data-tab="broker">保經資料</button>
@@ -36,7 +37,7 @@
       <label>至 <input id="cTo" class="d7" maxlength="7" inputmode="numeric"></label>
       <button type="button" id="btnPreview">預覽</button>
       <button type="button" id="btnCreate" class="primary">開立傳票</button>
-      <span class="hint">出單立帳（營業稅外加）、收費（收入傳票）、理賠結案、理賠付款、佣金立帳、佣金付款（支出傳票）；已開立的不會重開。來源月份已結帳者改用今天開立。</span>
+      <span class="hint">出單立帳（含批單，營業稅外加）、收費（收入傳票）、理賠結案、理賠付款、佣金立帳、佣金付款、退保費（支出傳票）；已開立的不會重開。來源月份已結帳者改用今天開立。</span>
     </div>
     <div id="createOut"></div>
   </section>
@@ -75,6 +76,25 @@
     </div>
     <p class="hint">登錄（待付款）→ 確認付款（立銀行存款支出；開票需支票號碼）→ 到「傳票開立」開支出傳票（借 應付保險賠款／貸 銀行存款）。已開支出傳票的付款單要取消，請先作廢或沖正該傳票。</p>
     <div id="payOut"></div>
+  </section>
+
+  <!-- 退保費 -->
+  <section id="tab-refund" class="panel hidden">
+    <h3 class="sec">待退費 <small class="hint">批減、退保、註銷（已收費保單）的批單，批單立帳傳票開立後才能退費</small></h3>
+    <div class="bar">
+      <label>關鍵字 <input id="rfKw" placeholder="保單號碼／批單號碼／被保險人"></label>
+      <button type="button" id="btnRefundable">查詢</button>
+    </div>
+    <div id="rfOut"></div>
+    <h3 class="sec">退費單</h3>
+    <div class="bar">
+      <label>退費日 <input id="rlFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="rlTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>狀態 <select id="rlStatus"><option value="">全部</option><option>已退費</option><option>已作廢</option></select></label>
+      <button type="button" id="btnRefunds">查詢</button>
+    </div>
+    <p class="hint">退費 → 立銀行存款支出、帳款檔批單改已收付（退撥單號＝退費單號），追回的佣金改可付（下期對帳單扣回）→ 到「傳票開立」開退保費傳票（借 應收保費／貸 銀行存款）。未開傳票的退費可取消。</p>
+    <div id="rlOut"></div>
   </section>
 
   <!-- 佣金 -->

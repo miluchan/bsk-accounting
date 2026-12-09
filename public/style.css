@@ -114,3 +114,4 @@ h3.sec small { font-weight: 400; margin-left: 6px; }
 .tag.已支付 { background: #e8d9d8; color: var(--maroon); }
 .tag.已彙計 { background: #e3e7f7; color: #34408a; }
 .tag.已確認 { background: #fff3cd; color: #7a5b00; }
+.t td button { white-space: nowrap; }

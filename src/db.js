@@ -89,16 +89,16 @@ async function loadGl(client) {
 
 /** 區間內尚未開立傳票的來源：出單立帳、收費沖銷、理賠結案 */
 async function pendingSources(client, from, to) {
-  const cols = 'a.id, a.ipolicy1, a.nassured, a.insure_type, a.mprem, a.mprem_nt, a.dplyend, a.dpay, a.frcvpay, a.ipay, a.fpay_cond';
+  const cols = 'a.id, a.ipolicy1, a.iendorse, a.ftype, a.nassured, a.insure_type, a.mprem, a.mprem_nt, a.dplyend, a.dpay, a.frcvpay, a.ipay, a.fpay_cond';
   const { rows: issueRows } = await client.query(
     `SELECT ${cols} FROM ao_plyedr_prem a
-      WHERE a.ftype = 'P' AND a.dplyend BETWEEN $1 AND $2
+      WHERE a.ftype IN ('P', 'E', '1', '5') AND a.dplyend BETWEEN $1 AND $2 AND a.mprem_nt <> 0
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = a.id AND s.vtype = 'ISSUE')
-      ORDER BY a.dplyend, a.ipolicy1`, [from, to]);
+      ORDER BY a.dplyend, a.ipolicy1, a.id`, [from, to]);
   const { rows: receiptRows } = await client.query(
     `SELECT ${cols}, t.id AS bank_txn_id FROM ao_plyedr_prem a
        LEFT JOIN bank_txn t ON a.ipay <> '' AND t.ref_no = a.ipay AND t.dc = 'D' AND t.voucher_no IS NULL
-      WHERE a.ftype = 'P' AND a.frcvpay = 'P' AND a.dpay BETWEEN $1 AND $2
+      WHERE a.ftype IN ('P', 'E') AND a.frcvpay = 'P' AND a.mprem_nt > 0 AND a.dpay BETWEEN $1 AND $2
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = a.id AND s.vtype = 'RECEIPT')
       ORDER BY a.dpay, a.ipolicy1`, [from, to]);
   const { rows: claimRows } = await client.query(
@@ -117,8 +117,17 @@ async function pendingSources(client, from, to) {
       ORDER BY p.pay_date, p.pay_no`, [from, to]);
   let commitRows = [];
   let cpayRows = [];
+  let refundRows = [];
   const { rows: [t] } = await client.query(
-    "SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt");
+    `SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt,
+            to_regclass('public.refund_pay') IS NOT NULL AS refund`);
+  if (t.refund) {
+    ({ rows: refundRows } = await client.query(
+      `SELECT id, refund_no, ipolicy1, payee_name, amount, pay_date, bank_txn_id FROM refund_pay
+        WHERE status = '已退費' AND voucher_no IS NULL AND pay_date BETWEEN $1 AND $2
+          AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = refund_pay.id AND s.vtype = 'REFUND')
+        ORDER BY pay_date, refund_no`, [from, to]));
+  }
   if (t.commit) {
     ({ rows: commitRows } = await client.query(
       `SELECT c.id, rtrim(c.ipolicy1) AS ipolicy1, c.agent_type, rtrim(c.iofficer) AS iofficer, rtrim(c.ibroker) AS ibroker, c.dplyend, c.mcommit_nt,
@@ -136,7 +145,7 @@ async function pendingSources(client, from, to) {
           AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = comm_stmt.id AND s.vtype = 'CPAY')
         ORDER BY pay_date, stmt_no`, [from, to]));
   }
-  return { issueRows, receiptRows, claimRows, paymentRows, commitRows, cpayRows };
+  return { issueRows, receiptRows, claimRows, paymentRows, commitRows, cpayRows, refundRows };
 }
 
 /**
@@ -197,6 +206,10 @@ async function createVouchers(from, to, user) {
         await client.query('UPDATE ao_commit SET iacc = $1, dacc = $2 WHERE id = ANY($3::bigint[])', [v.voucher_no, taipeiToday(), v.ledgerIds]);
       } else if (v.vtype === 'CPAY') {
         await client.query('UPDATE comm_stmt SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, v.ledgerIds]);
+      } else if (v.vtype === 'REFUND') {
+        // 退費單、帳款檔批單列（收費製票號碼＝退費傳票）
+        const { rows: rf } = await client.query('UPDATE refund_pay SET voucher_no = $1 WHERE id = ANY($2::bigint[]) RETURNING ledger_id', [v.voucher_no, v.ledgerIds]);
+        await client.query('UPDATE ao_plyedr_prem SET ircv_acc = $1, drcv_acc = $2 WHERE id = ANY($3::bigint[])', [v.voucher_no, taipeiToday(), rf.map((x) => x.ledger_id)]);
       } else {
       const [tbl, noCol, dayCol] = v.vtype === 'CLAIM' ? ['ao_stl_close', 'iacc', 'dacc']
         : v.vtype === 'ISSUE' ? ['ao_plyedr_prem', 'iacc', 'dacc'] : ['ao_plyedr_prem', 'ircv_acc', 'drcv_acc'];
@@ -272,9 +285,11 @@ async function releaseSources(client, no) {
   await client.query(`UPDATE ao_stl_close SET iacc = '', dacc = NULL WHERE iacc = $1`, [no]);
   await client.query('UPDATE claim_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   const { rows: [t] } = await client.query(
-    "SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt");
+    `SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt,
+            to_regclass('public.refund_pay') IS NOT NULL AS refund`);
   if (t.commit) await client.query(`UPDATE ao_commit SET iacc = '', dacc = NULL WHERE iacc = $1`, [no]);
   if (t.stmt) await client.query('UPDATE comm_stmt SET voucher_no = NULL WHERE voucher_no = $1', [no]);
+  if (t.refund) await client.query('UPDATE refund_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   // 銀行存款檔：沖銷時建立的存入、付款時建立的支出 → 清除傳票號碼；開傳票時補建的存入（舊資料）→ 刪除，下次開立會再補建
   await client.query(`UPDATE bank_txn SET voucher_no = NULL WHERE voucher_no = $1 AND (suspense_id IS NOT NULL OR dc = 'C')`, [no]);
   await client.query(`DELETE FROM bank_txn WHERE voucher_no = $1 AND suspense_id IS NULL AND dc = 'D'`, [no]);
@@ -366,10 +381,11 @@ async function closePeriod(period, user) {
     if (open.length) throw new DbError(409, `請先結帳 ${open.join('、')}`);
     const lastDay = new Date(Date.parse(end) - 86400000).toISOString().slice(0, 10);
     const p = await pendingSources(client, start, lastDay);
-    const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length;
+    const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length
+      + p.refundRows.length;
     if (pending) {
       throw new DbError(409, `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、`
-        + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}）`);
+        + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}）`);
     }
     const { rows: [t] } = await client.query(
       `SELECT COALESCE(SUM(l.dr), 0)::bigint AS dr, COALESCE(SUM(l.cr), 0)::bigint AS cr
@@ -1050,12 +1066,98 @@ async function getStatement(id) {
   return { ...trimRow(s), items: items.map((x) => ({ ...x, mpremium: Number(x.mpremium), mcommit_nt: Number(x.mcommit_nt) })), payee };
 }
 
+// ═════════ 退保費（批減／退保／註銷） ═════════
+
+/** 待退費：帳款檔批單列（負數、F 退保審過、批單立帳傳票已開） */
+async function listRefundable(kw = '') {
+  const [t] = await q("SELECT to_regclass('public.ao_endorse') IS NOT NULL AS ok");
+  const rows = await q(
+    `SELECT a.id, rtrim(a.ipolicy1) AS ipolicy1, rtrim(a.iendorse) AS iendorse, a.ftype, a.nassured, a.dplyend, (-a.mprem_nt)::bigint AS amount,
+            rtrim(a.iacc) AS iacc, rtrim(a.eprocess) AS eprocess, rtrim(a.aassured) AS aassured
+            ${t.ok ? ", (SELECT e.reason FROM ao_endorse e WHERE e.ledger_id = a.id LIMIT 1) AS reason" : ", '' AS reason"}
+       FROM ao_plyedr_prem a
+      WHERE a.mprem_nt < 0 AND a.frcvpay = 'F' AND a.iacc <> ''
+        AND ($1 = '' OR a.ipolicy1 ILIKE $2 OR a.nassured ILIKE $2 OR a.iendorse ILIKE $2)
+      ORDER BY a.dplyend, a.id LIMIT 300`, [kw, `%${kw}%`]);
+  const [w] = await q(`SELECT count(*)::int AS n FROM ao_plyedr_prem WHERE mprem_nt < 0 AND frcvpay = 'F' AND iacc = ''`);
+  return { rows: rows.map((r) => ({ ...trimRow(r), id: Number(r.id), amount: Number(r.amount) })), no_voucher: w.n };
+}
+
+async function nextRefundNo(client, day) {
+  const { rows: [r] } = await client.query(
+    `INSERT INTO policy_no_seq (prefix, day, last) VALUES ('F', $1, 1)
+     ON CONFLICT (prefix, day) DO UPDATE SET last = policy_no_seq.last + 1 RETURNING last`, [day]);
+  return `F${roc(day)}${String(r.last).padStart(4, '0')}`;
+}
+
+/** 退費：立退費單、銀存支出；帳款檔批單列改已收付（P、退撥單號）；追回的佣金改已收費（下期對帳單扣回） */
+async function createRefund(p, user) {
+  const day = p.pay_date || taipeiToday();
+  if (day > taipeiToday()) throw new DbError(400, '退費日不可晚於今天');
+  return tx(async (client) => {
+    await assertOpen(client, day, '退費');
+    const { rows: [l] } = await client.query(
+      `SELECT * FROM ao_plyedr_prem WHERE id = $1 FOR UPDATE`, [p.ledger_id]);
+    if (!l || Number(l.mprem_nt) >= 0 || l.frcvpay.trim() !== 'F') throw new DbError(409, '這筆帳款不是待退費的批單');
+    if (!l.iacc.trim()) throw new DbError(409, '批單立帳傳票尚未開立，請先到「傳票開立」開立');
+    const amount = -Number(l.mprem_nt);
+    const no = await nextRefundNo(client, day);
+    const { rows: [bk] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
+    const bankCode = bk ? bk.bank_code : 'B001';
+    const { rows: [t] } = await client.query(
+      `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond) VALUES ($1, $2, 'C', $3, $4, $5, $6) RETURNING id`,
+      [day, bankCode, amount, `退保費 ${l.ipolicy1.trim()} ${p.payee_name}`.slice(0, 100), no, p.pay_cond]);
+    const { rows: [r] } = await client.query(
+      `INSERT INTO refund_pay (refund_no, ledger_id, ipolicy1, iendorse, payee_name, payee_id, pay_cond, payee_bank, payee_account, check_no,
+                               bank_code, amount, pay_date, bank_txn_id, memo, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
+      [no, l.id, l.ipolicy1.trim(), l.iendorse.trim(), p.payee_name, p.payee_id, p.pay_cond, p.payee_bank, p.payee_account, p.check_no,
+        bankCode, amount, day, t.id, p.memo, user || '']);
+    await client.query(`UPDATE ao_plyedr_prem SET frcvpay = 'P', ipay = $2, dpay = $3, fpay_cond = $4 WHERE id = $1`,
+      [l.id, no, day, p.pay_cond === '4' ? '4' : p.pay_cond]);
+    const { rows: [c] } = await client.query("SELECT to_regclass('public.ao_commit') IS NOT NULL AS ok");
+    if (c.ok) await client.query(`UPDATE ao_commit SET fstatus = 'R', ircv = $2, drcv = $3 WHERE ledger_id = $1 AND fstatus = 'N'`, [l.id, no, day]);
+    return { ...trimRow(r), id: Number(r.id), amount };
+  });
+}
+
+/** 取消退費：還沒開退保費傳票者；銀存支出刪除、帳款檔批單列回 F；追回佣金回未收費（已列入對帳單者不可取消） */
+async function cancelRefund(id, reason, user) {
+  return tx(async (client) => {
+    const { rows: [r] } = await client.query('SELECT * FROM refund_pay WHERE id = $1 FOR UPDATE', [id]);
+    if (!r) throw new DbError(404, '查無退費單');
+    if (r.status !== '已退費') throw new DbError(409, `退費單狀態為「${r.status.trim()}」`);
+    if (r.voucher_no) throw new DbError(409, `已開立退保費傳票 ${r.voucher_no.trim()}，請先作廢或沖正該傳票`);
+    await assertOpen(client, r.pay_date, '取消退費');
+    const { rows: [c] } = await client.query("SELECT to_regclass('public.ao_commit') IS NOT NULL AS ok");
+    if (c.ok) {
+      const { rows: [g] } = await client.query(`SELECT count(*)::int AS n FROM ao_commit WHERE ledger_id = $1 AND fstatus IN ('S', 'P')`, [r.ledger_id]);
+      if (g.n) throw new DbError(409, '追回的佣金已列入佣金對帳單，請先作廢該對帳單');
+      await client.query(`UPDATE ao_commit SET fstatus = 'N', ircv = '', drcv = NULL WHERE ledger_id = $1 AND fstatus = 'R'`, [r.ledger_id]);
+    }
+    await client.query(`UPDATE refund_pay SET status = '已作廢', bank_txn_id = NULL, voided_at = now(), void_reason = $2 WHERE id = $1`,
+      [id, `${String(reason || '').slice(0, 80)}（${user || ''}）`]);
+    if (r.bank_txn_id) await client.query('DELETE FROM bank_txn WHERE id = $1 AND voucher_no IS NULL', [r.bank_txn_id]);
+    await client.query(`UPDATE ao_plyedr_prem SET frcvpay = 'F', ipay = '', dpay = NULL, fpay_cond = '' WHERE id = $1`, [r.ledger_id]);
+    return { ok: true, refund_no: r.refund_no.trim() };
+  });
+}
+
+async function listRefunds(from, to, status) {
+  const [t] = await q("SELECT to_regclass('public.refund_pay') IS NOT NULL AS ok");
+  if (!t.ok) throw new DbError(409, '退費資料表尚未建立，請先執行財會 /api/init');
+  return (await q(
+    `SELECT * FROM refund_pay WHERE pay_date BETWEEN $1 AND $2 AND ($3 = '' OR status = $3) ORDER BY pay_date DESC, id DESC LIMIT 500`,
+    [from, to, status || ''])).map((r) => ({ ...trimRow(r), id: Number(r.id), amount: Number(r.amount) }));
+}
+
 module.exports = {
   DbError, getPool, taipeiToday, periodOf,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
   listPeriods, closePeriod, trialBalance, subledger,
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
+  listRefundable, createRefund, cancelRefund, listRefunds,
   getCommit, listBrokers, saveBroker, saveAgent,
   previewStatements, createStatements, confirmStatement, payStatements, unpayStatement, voidStatement, listStatements, getStatement,
   COMM_STATUS, listRateVers, createRateVer, saveRateVer, activateRateVer, deactivateRateVer, deleteRateVer, listCommits,

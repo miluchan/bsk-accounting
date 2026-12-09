@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -57,6 +57,7 @@
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
+    if (b.dataset.tab === 'refund' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRefundable().catch((e) => toast(e.message, true)); loadRefunds().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'broker') loadBrokers().catch((e) => toast(e.message, true));
     if (b.dataset.tab === 'stmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadStmts().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'comm' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRates().catch((e) => toast(e.message, true)); }
@@ -267,6 +268,71 @@
     const reason = prompt(`取消付款單 ${t.dataset.no}\n已付款者會刪除銀行存款支出。請輸入取消原因：`);
     if (!reason || !reason.trim()) return;
     busy(t, async () => { await post({ op: 'paycancel', id: Number(t.dataset.id), reason }); toast(`${t.dataset.no} 已取消`); await Promise.all([loadPayments(), loadPayable()]); });
+  });
+
+  // ═════════ 退保費 ═════════
+  const RFTYPE = { E: '批減', 1: '退保', 5: '註銷' };
+  const RFREASON = { REQUEST: '要保人申請', TRANSFER: '過戶', SCRAP: '報廢／繳銷牌照', INSURER: '公司終止', DUP: '重複投保', VOID: '自始無效' };
+  const RFCOND = { 1: '現金', 2: '開票', 3: '匯款', 4: '刷退' };
+  $('rlFrom').value = roc(monthStart); $('rlTo').value = roc(today);
+  let rfRows = [];
+  async function loadRefundable() {
+    const d = await get('refundable', { kw: $('rfKw').value.trim() });
+    rfRows = d.rows;
+    const warn = d.no_voucher ? `<div class="msg err">另有 ${d.no_voucher} 筆待退費批單還沒開立批單立帳傳票，請先到「傳票開立」開立（出單立帳會一併開）。</div>` : '';
+    $('rfOut').innerHTML = warn + (rfRows.length ? `<div class="wrap"><table class="t"><thead><tr><th>批單號碼</th><th>保單號碼</th><th>種類</th><th>被保險人</th><th>批改日</th><th class="n">退費金額</th><th>說明</th><th></th></tr></thead><tbody>
+      ${rfRows.map((r, i) => `<tr><td class="mono">${esc(r.iendorse)}</td><td class="mono">${esc(r.ipolicy1)}</td><td>${RFTYPE[r.ftype] || r.ftype}${r.reason ? `<br><small>${esc(RFREASON[r.reason] || r.reason)}</small>` : ''}</td>
+        <td>${esc(r.nassured)}</td><td>${rocShow(r.dplyend)}</td><td class="n money"><b>${num(r.amount)}</b></td><td><small>${esc(r.eprocess)}</small></td>
+        <td><button class="small primary rfGo" data-i="${i}">退費</button></td></tr>`).join('')}</tbody></table></div>` : empty('沒有待退費的批單'));
+  }
+  $('btnRefundable').onclick = (e) => busy(e.target, loadRefundable);
+  $('rfOut').addEventListener('click', (e) => {
+    if (!e.target.classList.contains('rfGo')) return;
+    const r = rfRows[Number(e.target.dataset.i)];
+    modal(`退費　${r.iendorse}`, `<div class="kv"><div><span>保單號碼</span>${esc(r.ipolicy1)}</div><div><span>種類</span>${RFTYPE[r.ftype] || ''}</div><div><span>退費金額</span><b>${num(r.amount)}</b></div></div>
+      <div class="form">
+        <label class="r" for="rPayee">受款人</label><input id="rPayee" maxlength="60" value="${esc(r.nassured)}">
+        <label class="r" for="rPid">身分證／統編</label><input id="rPid" maxlength="12" placeholder="選填">
+        <label class="r">退費方式</label><div class="radios">
+          <label><input type="radio" name="rCond" value="3" checked> 匯款</label><label><input type="radio" name="rCond" value="2"> 開票</label>
+          <label><input type="radio" name="rCond" value="1"> 現金</label><label><input type="radio" name="rCond" value="4"> 刷退</label></div>
+        <label class="r r3" for="rBank">受款銀行代碼</label><input class="r3" id="rBank" maxlength="7" inputmode="numeric">
+        <label class="r r3" for="rAcct">受款帳號</label><input class="r3" id="rAcct" maxlength="20" inputmode="numeric">
+        <label class="r r2 hidden" for="rCheck">支票號碼</label><input class="r2 hidden" id="rCheck" maxlength="20">
+        <label class="r" for="rDate">退費日</label><input id="rDate" class="d7" maxlength="7" inputmode="numeric" value="${roc(today)}">
+        <label class="r" for="rMemo">備註</label><input id="rMemo" maxlength="100">
+      </div>
+      <div class="form-actions"><button type="button" id="rCancel">取消</button><button type="button" id="rOk" class="primary">確認退費</button></div>`);
+    const sync = () => { const c = document.querySelector('input[name=rCond]:checked').value;
+      document.querySelectorAll('.r3').forEach((x) => x.classList.toggle('hidden', c !== '3')); document.querySelectorAll('.r2').forEach((x) => x.classList.toggle('hidden', c !== '2')); };
+    document.querySelectorAll('input[name=rCond]').forEach((x) => x.addEventListener('change', sync));
+    $('rCancel').onclick = () => $('modal').classList.add('hidden');
+    $('rOk').onclick = (ev) => busy(ev.target, async () => {
+      const d = await post({ op: 'refund', ledger_id: r.id, payee_name: $('rPayee').value, payee_id: $('rPid').value, pay_cond: document.querySelector('input[name=rCond]:checked').value,
+        payee_bank: $('rBank').value, payee_account: $('rAcct').value, check_no: $('rCheck').value, pay_date: $('rDate').value, memo: $('rMemo').value });
+      $('modal').classList.add('hidden');
+      toast(`已退費，退費單號 ${d.refund_no}`);
+      await Promise.all([loadRefundable(), loadRefunds()]);
+    });
+  });
+  async function loadRefunds() {
+    const rows = await get('refunds', { from: $('rlFrom').value, to: $('rlTo').value, status: $('rlStatus').value });
+    $('rlOut').innerHTML = rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>退費單號</th><th>退費日</th><th>保單／批單</th><th>受款人</th><th>方式</th><th class="n">金額</th><th>狀態</th><th>傳票</th><th></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr><td class="mono">${esc(r.refund_no)}</td><td>${rocShow(r.pay_date)}</td><td class="mono">${esc(r.ipolicy1)}<br><small>${esc(r.iendorse)}</small></td>
+        <td>${esc(r.payee_name)}</td><td>${RFCOND[r.pay_cond] || r.pay_cond}${r.pay_cond === '3' ? `<br><small>${esc(r.payee_bank)} ${esc(maskAcct(r.payee_account))}</small>` : r.check_no ? `<br><small>${esc(r.check_no)}</small>` : ''}</td>
+        <td class="n money">${num(r.amount)}</td><td>${tag(r.status === '已退費' ? '已付款' : r.status)}${r.void_reason ? `<br><small>${esc(r.void_reason)}</small>` : ''}</td>
+        <td class="mono">${r.voucher_no ? `<a href="#" class="rlV" data-no="${esc(r.voucher_no)}">${esc(r.voucher_no)}</a>` : r.status === '已退費' ? '<small>待開立</small>' : ''}</td>
+        <td>${r.status === '已退費' && !r.voucher_no ? `<button class="small danger rlCancel" data-id="${r.id}" data-no="${esc(r.refund_no)}">取消</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>` : empty('查無退費單');
+  }
+  $('btnRefunds').onclick = (e) => busy(e.target, loadRefunds);
+  $('rlOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.classList.contains('rlV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (!t.classList.contains('rlCancel')) return;
+    const reason = prompt(`取消退費 ${t.dataset.no}\n會刪除銀行存款支出，批單回到待退費。請輸入原因：`);
+    if (!reason || !reason.trim()) return;
+    busy(t, async () => { await post({ op: 'refundcancel', id: Number(t.dataset.id), reason }); toast(`${t.dataset.no} 已取消`); await Promise.all([loadRefundable(), loadRefunds()]); });
   });
 
   // ═════════ 佣金 ═════════

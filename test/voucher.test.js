@@ -50,3 +50,17 @@ test('佣金立帳：借 佣金支出（依險類）／貸 應付佣金（依受
   assert.deepStrictEqual(cp.lines.map((l) => [l.account_code, l.dr, l.cr]), [['2151', 4352, 0], ['1113', 0, 4134], ['2171', 0, 218]]);
   assert.deepStrictEqual(cp.bankTxns, [{ bank_txn_id: 99 }]);
 });
+
+test('批單：減費、退費借貸相反（含營業稅對稱沖回）', () => {
+  const rows = [
+    { id: 1, ipolicy1: 'AC1', iendorse: '', ftype: 'P', mprem_nt: 1350, dplyend: '2026-12-09', nassured: '王' },
+    { id: 2, ipolicy1: 'AC1', iendorse: 'AC1-01', ftype: '1', mprem_nt: -1350, dplyend: '2026-12-09', nassured: '王' },
+  ];
+  const r = V.buildVouchers(rows, [], gl);
+  const v = r.vouchers[0];
+  assert.deepStrictEqual(v.lines.map((l) => [l.account_code, l.dr, l.cr]), [['1151', 1350, 0], ['1151', 0, 1350]], '收入、稅額淨額為 0 不出分錄');
+  const r2 = V.buildVouchers([rows[1]], [], gl);
+  assert.deepStrictEqual(r2.vouchers[0].lines.map((l) => [l.account_code, l.dr, l.cr]),
+    [['1151', 0, 1350], ['4122', 1350, 0], ['5191', 0, 68], ['2131', 68, 0]]);
+  assert.strictEqual(V.taxOf(-1350, 0.05), -68);
+});

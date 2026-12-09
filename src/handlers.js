@@ -230,6 +230,23 @@ const handlers = {
         case 'rateon': return ok(await db.activateRateVer(Number(body.ver_id), user.c));
         case 'rateoff': return ok(await db.deactivateRateVer(Number(body.ver_id)));
         case 'ratedel': return ok(await db.deleteRateVer(Number(body.ver_id)));
+        case 'refund': {
+          const f = { ledger_id: Number(body.ledger_id), payee_name: txt(body.payee_name, 60), payee_id: txt(body.payee_id, 12).toUpperCase(),
+            pay_cond: txt(body.pay_cond, 1), payee_bank: txt(body.payee_bank, 7), payee_account: txt(body.payee_account, 20).replace(/[\s-]/g, ''),
+            check_no: txt(body.check_no, 20), memo: txt(body.memo, 100), pay_date: body.pay_date ? isoDate(body.pay_date) : null };
+          if (!f.ledger_id) throw new HttpError(400, '缺少批單');
+          if (!f.payee_name) throw new HttpError(400, '請輸入受款人');
+          if (!['1', '2', '3', '4'].includes(f.pay_cond)) throw new HttpError(400, '退費方式請選 現金／開票／匯款／刷退');
+          if (f.pay_cond === '3' && (!/^\d{3,7}$/.test(f.payee_bank) || !/^\d{6,16}$/.test(f.payee_account))) throw new HttpError(400, '匯款請輸入受款銀行代碼（3～7 碼）與帳號（6～16 碼）');
+          if (f.pay_cond === '2' && !f.check_no) throw new HttpError(400, '開票請輸入支票號碼');
+          if (f.pay_cond !== '3') { f.payee_bank = ''; f.payee_account = ''; }
+          if (body.pay_date && !f.pay_date) throw new HttpError(400, '退費日格式錯誤（民國 7 碼）');
+          return ok(await db.createRefund(f, user.c));
+        }
+        case 'refundcancel':
+          if (!Number(body.id)) throw new HttpError(400, '缺少退費單');
+          if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入取消原因');
+          return ok(await db.cancelRefund(Number(body.id), body.reason, user.c));
         case 'brokersave': return ok(await db.saveBroker(brokerInput(body), user.c));
         case 'agentsave': return ok(await db.saveAgent(agentInput(body), user.c));
         case 'stmtcreate': {
@@ -315,6 +332,8 @@ const handlers = {
         return ok(r);
       }
       case 'brokers': return ok(await db.listBrokers());
+      case 'refundable': return ok(await db.listRefundable(txt(query.kw, 20)));
+      case 'refunds': { const [f, t] = range(query, 366); return ok(await db.listRefunds(f, t, ['已退費', '已作廢'].includes(query.status) ? query.status : '')); }
       case 'stmtpreview': {
         const [from, to] = range(query, 366);
         return ok(await db.previewStatements(query.agent === 'B' ? 'B' : 'E', from, to));

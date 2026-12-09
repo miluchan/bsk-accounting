@@ -18,6 +18,8 @@
  *
  *   COMMIT  佣金立帳（佣金帳款檔 ao_commit，依出單日 dplyend）  轉帳傳票
  *           借 佣金支出（依明細險類 insure_kind＝科目代碼，彙總）／貸 應付佣金（依受款人：保經代號／公司業代代號）
+ *   REFUND  退保費（退費單 refund_pay，依退費日）  支出傳票：借 應收保費（逐張保單）／貸 銀行存款
+ *   ※ 批單（批加／批減／退保／註銷）跟出單立帳一起開；減費、退費借貸相反（借 保費收入、應付營業稅／貸 應收保費、營業稅）
  *   CPAY    佣金付款（佣金對帳單 comm_stmt，已付款，依付款日 pay_date）  支出傳票
  *           借 應付佣金（依受款人）／貸 銀行存款（實付）、代扣稅款（扣繳）
  *
@@ -208,6 +210,7 @@ const VTYPES = {
   PAYMENT: { kind: '支出傳票', label: '理賠付款' },
   COMMIT: { kind: '轉帳傳票', label: '佣金立帳' },
   CPAY: { kind: '支出傳票', label: '佣金付款' },
+  REFUND: { kind: '支出傳票', label: '退保費' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 
@@ -218,7 +221,7 @@ const amountOf = (row) => Math.round(Number(row.mprem_nt) || Number(row.mprem) |
 /** 營業稅外加（公司負擔）：稅額 = 保費 × 稅率，四捨五入到元 */
 function taxOf(premium, rate) {
   const r = Number(rate) || 0;
-  return r > 0 ? Math.round(premium * r) : 0;
+  return r > 0 ? Math.sign(premium) * Math.round(Math.abs(premium) * r) : 0; // 批減／退保為負數，與原保單對稱四捨五入
 }
 
 /** 依正負放借方或貸方 */
@@ -232,7 +235,7 @@ const sideLine = (code, amt, ipolicy1, memo, debitWhenPositive) => {
  * issueRows：尚未開立「出單立帳」的帳款；receiptRows：尚未開立「收費沖銷」的帳款
  * 回傳 { vouchers: [{ vtype, vkind, vdate, summary, lines, ledgerIds, totalDr, totalCr }], skipped: [{ ipolicy1, vtype, reason }] }
  */
-function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows = [], { commitRows = [], cpayRows = [] } = {}) {
+function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows = [], { commitRows = [], cpayRows = [], refundRows = [] } = {}) {
   const skipped = [];
   const vouchers = [];
   const name = (code) => (gl.accounts.find((a) => a.code === code) || {}).name || code;
@@ -264,18 +267,20 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
       const amt = amountOf(r);
       const pm = gl.premium[prefixOf(r.ipolicy1)];
       if (!pm) { skipped.push({ ipolicy1: r.ipolicy1, vtype: 'ISSUE', reason: `保單字軌 ${prefixOf(r.ipolicy1) || '(無)'} 未設定收入科目（gl_premium_map）` }); continue; }
-      if (amt <= 0) { skipped.push({ ipolicy1: r.ipolicy1, vtype: 'ISSUE', reason: '保費為 0' }); continue; }
-      debits.push({ account_code: gl.map.AR, dr: amt, cr: 0, ipolicy1: r.ipolicy1, memo: `${pm.label} ${r.nassured || ''}`.trim() });
+      if (!amt) { skipped.push({ ipolicy1: r.ipolicy1, vtype: 'ISSUE', reason: '保費為 0' }); continue; }
+      const end = String(r.iendorse || '').trim();
+      // 批單（批加／批減／退保／註銷）：加費同原保單；減費、退費借貸相反（借 保費收入／貸 應收保費）
+      debits.push(sideLine(gl.map.AR, amt, r.ipolicy1, `${pm.label}${end ? ` 批單 ${end}` : ''} ${r.nassured || ''}`.trim(), true));
       credits.set(pm.revenue_code, (credits.get(pm.revenue_code) || 0) + amt);
       taxTotal += taxOf(amt, pm.tax_rate);
       ids.push(r.id);
     }
     if (!ids.length) continue;
-    const creditLines = [...credits.entries()].sort(([a], [b]) => a.localeCompare(b))
-      .map(([code, amt]) => ({ account_code: code, dr: 0, cr: amt, ipolicy1: '', memo: '保費收入' }));
+    const creditLines = [...credits.entries()].sort(([a], [b]) => a.localeCompare(b)).filter(([, a]) => a)
+      .map(([code, amt]) => sideLine(code, amt, '', amt > 0 ? '保費收入' : '保費收入（批減／退保）', false));
     const taxLines = taxTotal ? [
-      { account_code: gl.map.TAX_EXP || '5191', dr: taxTotal, cr: 0, ipolicy1: '', memo: '營業稅（保費外加）' },
-      { account_code: gl.map.TAX, dr: 0, cr: taxTotal, ipolicy1: '', memo: '應付營業稅' },
+      sideLine(gl.map.TAX_EXP || '5191', taxTotal, '', '營業稅（保費外加）', true),
+      sideLine(gl.map.TAX, taxTotal, '', '應付營業稅', false),
     ] : [];
     finish({
       vtype: 'ISSUE', vkind: VTYPES.ISSUE.kind, vdate: day,
@@ -435,8 +440,28 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
     });
   }
 
-  // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案 → 理賠付款 → 佣金立帳 → 佣金付款
-  const ORDER = { ISSUE: 0, RECEIPT: 1, CLAIM: 2, PAYMENT: 3, COMMIT: 4, CPAY: 5 };
+  // 退保費（退費單 refund_pay，依退費日）：借 應收保費（逐張保單，沖掉批單的貸方餘額）／貸 銀行存款
+  for (const [day, rows] of byDay(refundRows, 'pay_date')) {
+    const debits = [];
+    const ids = [];
+    const txns = [];
+    let total = 0;
+    for (const r of rows) {
+      const amt = Math.round(Number(r.amount));
+      if (!(amt > 0)) { skipped.push({ ipolicy1: r.refund_no, vtype: 'REFUND', reason: '退費金額錯誤' }); continue; }
+      debits.push({ account_code: gl.map.AR, dr: amt, cr: 0, ipolicy1: String(r.ipolicy1).trim(),
+        memo: `退保費 ${String(r.refund_no).trim()} ${String(r.payee_name || '').trim()}`.trim() });
+      total += amt;
+      ids.push(r.id);
+      if (r.bank_txn_id) txns.push({ bank_txn_id: r.bank_txn_id });
+    }
+    if (!ids.length) continue;
+    finish({ vtype: 'REFUND', vkind: VTYPES.REFUND.kind, vdate: day, summary: `${roc(day)} 退保費 ${ids.length} 筆`,
+      lines: [...debits, { account_code: gl.map.BANK, dr: 0, cr: total, ipolicy1: '', memo: '退保費' }], ledgerIds: ids, bankTxns: txns });
+  }
+
+  // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案 → 理賠付款 → 佣金立帳 → 佣金付款 → 退保費
+  const ORDER = { ISSUE: 0, RECEIPT: 1, CLAIM: 2, PAYMENT: 3, COMMIT: 4, CPAY: 5, REFUND: 6 };
   vouchers.sort((a, b) => a.vdate.localeCompare(b.vdate) || ORDER[a.vtype] - ORDER[b.vtype]);
   return { vouchers, skipped };
 }

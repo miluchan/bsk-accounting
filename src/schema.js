@@ -102,4 +102,33 @@ CREATE TABLE IF NOT EXISTS comm_stmt (
 );
 CREATE INDEX IF NOT EXISTS comm_stmt_x1 ON comm_stmt (agent_type, payee_code);
 CREATE INDEX IF NOT EXISTS comm_stmt_x2 ON comm_stmt (status, created_at);
+
+-- ═════════ 退保費（批減／退保／註銷的退費）═════════
+-- 帳款檔批單列（負數、收支註記 F 退保審過）→ 退費（立銀存支出、帳款改 P、退撥單號＝退費單號）→ 退保費傳票
+CREATE TABLE IF NOT EXISTS refund_pay (
+  id            BIGSERIAL   PRIMARY KEY,
+  refund_no     VARCHAR(12) NOT NULL UNIQUE,          -- 退費單號 F + 民國年月日 + 4 碼（＝帳款檔退撥單號 ipay）
+  ledger_id     BIGINT      NOT NULL,                 -- 帳款檔批單列
+  ipolicy1      VARCHAR(20) NOT NULL,
+  iendorse      VARCHAR(20) NOT NULL DEFAULT '',
+  payee_name    VARCHAR(60) NOT NULL,
+  payee_id      VARCHAR(12) NOT NULL DEFAULT '',
+  pay_cond      CHAR(1)     NOT NULL CHECK (pay_cond IN ('1', '2', '3', '4')),  -- 1 現金 2 開票 3 匯款 4 刷退
+  payee_bank    VARCHAR(7)  NOT NULL DEFAULT '',
+  payee_account VARCHAR(20) NOT NULL DEFAULT '',
+  check_no      VARCHAR(20) NOT NULL DEFAULT '',
+  bank_code     VARCHAR(8)  NOT NULL DEFAULT '',
+  amount        NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+  pay_date      DATE        NOT NULL,
+  status        VARCHAR(4)  NOT NULL DEFAULT '已退費', -- 已退費 / 已作廢
+  bank_txn_id   BIGINT,
+  voucher_no    VARCHAR(16),
+  memo          VARCHAR(100) NOT NULL DEFAULT '',
+  created_by    VARCHAR(10) NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  voided_at     TIMESTAMPTZ,
+  void_reason   VARCHAR(100) NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS refund_pay_x1 ON refund_pay (ledger_id);
+CREATE INDEX IF NOT EXISTS refund_pay_x2 ON refund_pay (status, pay_date);
 `;
