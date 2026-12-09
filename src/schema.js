@@ -131,4 +131,55 @@ CREATE TABLE IF NOT EXISTS refund_pay (
 );
 CREATE INDEX IF NOT EXISTS refund_pay_x1 ON refund_pay (ledger_id);
 CREATE INDEX IF NOT EXISTS refund_pay_x2 ON refund_pay (status, pay_date);
+
+-- ═════════ 未滿期保費準備、強制險特別準備（月底提存，全額沖回法）═════════
+INSERT INTO gl_accounts (code, name, category, dc) VALUES
+  ('2201', '未滿期保費準備－火災保險',           '負債', 'C'),
+  ('2202', '未滿期保費準備－強制汽車責任保險',   '負債', 'C'),
+  ('2203', '未滿期保費準備－任意汽車保險',       '負債', 'C'),
+  ('2204', '未滿期保費準備－旅行平安保險',       '負債', 'C'),
+  ('2221', '特別準備金－強制汽車責任保險',       '負債', 'C'),
+  ('4201', '收回未滿期保費準備－火災保險',       '收入', 'C'),
+  ('4202', '收回未滿期保費準備－強制汽車責任保險', '收入', 'C'),
+  ('4203', '收回未滿期保費準備－任意汽車保險',   '收入', 'C'),
+  ('4204', '收回未滿期保費準備－旅行平安保險',   '收入', 'C'),
+  ('5201', '提存未滿期保費準備－火災保險',       '費用', 'D'),
+  ('5202', '提存未滿期保費準備－強制汽車責任保險', '費用', 'D'),
+  ('5203', '提存未滿期保費準備－任意汽車保險',   '費用', 'D'),
+  ('5204', '提存未滿期保費準備－旅行平安保險',   '費用', 'D'),
+  ('5221', '特別準備淨變動－強制汽車責任保險',   '費用', 'D')
+ON CONFLICT (code) DO NOTHING;
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS upr_code VARCHAR(10);      -- 未滿期保費準備（負債）
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS upr_exp_code VARCHAR(10);  -- 提存（費用）
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS upr_rev_code VARCHAR(10);  -- 收回（收入）
+UPDATE gl_premium_map SET
+  upr_code = CASE prefix WHEN 'PF' THEN '2201' WHEN 'CC' THEN '2202' WHEN 'AC' THEN '2203' WHEN 'TA' THEN '2204' END,
+  upr_exp_code = CASE prefix WHEN 'PF' THEN '5201' WHEN 'CC' THEN '5202' WHEN 'AC' THEN '5203' WHEN 'TA' THEN '5204' END,
+  upr_rev_code = CASE prefix WHEN 'PF' THEN '4201' WHEN 'CC' THEN '4202' WHEN 'AC' THEN '4203' WHEN 'TA' THEN '4204' END
+ WHERE upr_code IS NULL AND prefix IN ('PF', 'CC', 'AC', 'TA');
+INSERT INTO gl_account_map (map_key, account_code, note) VALUES
+  ('SPR', '2221', '特別準備金－強制汽車責任保險'),
+  ('SPR_EXP', '5221', '特別準備淨變動－強制汽車責任保險')
+ON CONFLICT (map_key) DO NOTHING;
+
+-- 準備金提存紀錄（每月一筆有效；作廢或沖正傳票 → 作廢，可重算重開）
+CREATE TABLE IF NOT EXISTS reserve_run (
+  id            BIGSERIAL   PRIMARY KEY,
+  period        CHAR(7)     NOT NULL,                 -- YYYY-MM
+  asof          DATE        NOT NULL,                 -- 月底
+  status        VARCHAR(4)  NOT NULL DEFAULT '有效',  -- 有效 / 作廢
+  voucher_no    VARCHAR(16),
+  lines         JSONB       NOT NULL,                 -- 各險種 { prefix, policies, premium, upr, prev_upr }
+  upr_total     NUMERIC(16,0) NOT NULL DEFAULT 0,
+  prev_total    NUMERIC(16,0) NOT NULL DEFAULT 0,
+  cc_upr_pure   NUMERIC(16,2) NOT NULL DEFAULT 0,     -- 強制險月底未滿期純保費
+  spr_written   NUMERIC(16,2) NOT NULL DEFAULT 0,     -- 本月簽單純保費
+  spr_earned    NUMERIC(16,2) NOT NULL DEFAULT 0,     -- 本月滿期純保費
+  spr_claims    NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 本月強制險已發生賠款
+  spr_change    NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 特別準備淨變動
+  spr_balance   NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 特別準備金餘額
+  created_by    VARCHAR(10) NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS reserve_run_u1 ON reserve_run (period) WHERE status = '有效';
 `;

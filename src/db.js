@@ -286,10 +286,11 @@ async function releaseSources(client, no) {
   await client.query('UPDATE claim_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   const { rows: [t] } = await client.query(
     `SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt,
-            to_regclass('public.refund_pay') IS NOT NULL AS refund`);
+            to_regclass('public.refund_pay') IS NOT NULL AS refund, to_regclass('public.reserve_run') IS NOT NULL AS reserve`);
   if (t.commit) await client.query(`UPDATE ao_commit SET iacc = '', dacc = NULL WHERE iacc = $1`, [no]);
   if (t.stmt) await client.query('UPDATE comm_stmt SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   if (t.refund) await client.query('UPDATE refund_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
+  if (t.reserve) await client.query(`UPDATE reserve_run SET status = '作廢' WHERE voucher_no = $1`, [no]);
   // 銀行存款檔：沖銷時建立的存入、付款時建立的支出 → 清除傳票號碼；開傳票時補建的存入（舊資料）→ 刪除，下次開立會再補建
   await client.query(`UPDATE bank_txn SET voucher_no = NULL WHERE voucher_no = $1 AND (suspense_id IS NOT NULL OR dc = 'C')`, [no]);
   await client.query(`DELETE FROM bank_txn WHERE voucher_no = $1 AND suspense_id IS NULL AND dc = 'D'`, [no]);
@@ -318,6 +319,9 @@ async function reverseVoucher(no, reason, user) {
     if (!v) throw new DbError(404, '查無此傳票');
     if (v.status !== '已過帳') throw new DbError(409, `「${v.status}」的傳票不能沖正${v.status === '已開立' ? '，未過帳請直接作廢' : ''}`);
     if (v.vtype === 'REVERSAL') throw new DbError(409, '沖正傳票不能再沖正');
+    if (v.vtype === 'RESERVE' && (await closedSet(client)).has(periodOf(v.vdate))) {
+      throw new DbError(409, '已結帳月份的準備金傳票不能沖正（差異會在下個月全額沖回、重新提存時自動更正）');
+    }
     const day = taipeiToday();
     await assertOpen(client, day, '開立沖正傳票');
     const { rows: lines } = await client.query('SELECT * FROM gl_voucher_line WHERE voucher_no = $1 ORDER BY line_no', [no]);
@@ -386,6 +390,14 @@ async function closePeriod(period, user) {
     if (pending) {
       throw new DbError(409, `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、`
         + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}）`);
+    }
+    // 準備金：該月要開立準備金傳票，且與重算結果一致（之後有出單、批改 → 作廢重開）
+    if ((await reserveReady(client)).run) {
+      const run = await reserveRunOf(client, period);
+      if (!run) throw new DbError(409, `${period} 還沒開立準備金傳票（未滿期保費準備、強制險特別準備），請到「準備金」作業開立`);
+      if (!reserveSame(run, await reserveCompute(client, period))) {
+        throw new DbError(409, `${period} 準備金傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）準備金傳票 ${run.voucher_no} 後重開`);
+      }
     }
     const { rows: [t] } = await client.query(
       `SELECT COALESCE(SUM(l.dr), 0)::bigint AS dr, COALESCE(SUM(l.cr), 0)::bigint AS cr
@@ -1151,12 +1163,151 @@ async function listRefunds(from, to, status) {
     [from, to, status || ''])).map((r) => ({ ...trimRow(r), id: Number(r.id), amount: Number(r.amount) }));
 }
 
+// ═════════ 未滿期保費準備、強制險特別準備 ═════════
+const U = require('./upr');
+
+async function reserveReady(client) {
+  const { rows: [r] } = await client.query(
+    `SELECT to_regclass('public.reserve_run') IS NOT NULL AS run, to_regclass('public.ao_endorse') IS NOT NULL AS endorse,
+            to_regclass('public.refund_param') IS NOT NULL AS param`);
+  return r;
+}
+
+/** 計算某月底的未滿期保費準備與強制險特別準備（不寫入） */
+async function reserveCompute(client, period) {
+  const ok = await reserveReady(client);
+  if (!ok.run) throw new DbError(409, '準備金資料表尚未建立，請先執行財會 /api/init');
+  const asof = U.monthEnd(period);
+  const from = `${period}-01`;
+  const prevEnd = U.monthEnd(U.prevPeriod(period));
+  const { rows } = await client.query(
+    `SELECT a.id, rtrim(a.ipolicy1) AS ipolicy1, rtrim(a.ftype) AS ftype, a.mprem_nt, a.dplyend, a.dbegin, a.dend
+            ${ok.endorse ? ', (SELECT e.eff_date FROM ao_endorse e WHERE e.ledger_id = a.id LIMIT 1) AS eff_date' : ', NULL AS eff_date'}
+       FROM ao_plyedr_prem a WHERE a.ftype IN ('P', 'E', '1', '5') AND a.mprem_nt <> 0 AND a.dplyend <= $1`, [asof]);
+  const terms = {};
+  if (ok.endorse) {
+    const { rows: t } = await client.query(
+      `SELECT ipolicy1, min((created_at AT TIME ZONE 'Asia/Taipei')::date) AS d FROM ao_endorse WHERE etype IN ('1', '5') GROUP BY ipolicy1`);
+    for (const x of t) terms[x.ipolicy1.trim()] = x.d;
+  }
+  const deduct = {};
+  if (ok.param) {
+    const { rows: pr } = await client.query(`SELECT prefix, deduct_amt FROM refund_param WHERE deduct_amt > 0`);
+    for (const x of pr) deduct[x.prefix.trim()] = Number(x.deduct_amt);
+  }
+  const { rows: maps } = await client.query('SELECT prefix, label, upr_code, upr_exp_code, upr_rev_code FROM gl_premium_map ORDER BY prefix');
+  const cur = U.computeUpr(rows, terms, asof, deduct);
+  const { rows: [prev] } = await client.query(
+    `SELECT * FROM reserve_run WHERE status = '有效' AND period < $1 ORDER BY period DESC LIMIT 1`, [period]);
+  const prevLines = Object.fromEntries((prev ? prev.lines : []).map((l) => [l.prefix, Number(l.upr)]));
+  const lines = maps.map((m) => {
+    const b = cur.byPrefix[m.prefix.trim()] || { policies: 0, premium: 0, upr: 0, upr_pure: 0 };
+    return { prefix: m.prefix.trim(), label: m.label.trim(), upr_code: m.upr_code, upr_exp_code: m.upr_exp_code, upr_rev_code: m.upr_rev_code,
+      policies: b.policies, premium: b.premium, upr: b.upr, prev_upr: prevLines[m.prefix.trim()] || 0 };
+  });
+  // 強制險特別準備
+  const cc = cur.byPrefix.CC || { upr_pure: 0 };
+  const prevRunIsLastMonth = prev && prev.period === U.prevPeriod(period);
+  const prevPure = prevRunIsLastMonth ? Number(prev.cc_upr_pure) : ((U.computeUpr(rows, terms, prevEnd, deduct).byPrefix.CC || {}).upr_pure || 0);
+  const written = U.writtenPure(rows, from, asof, 'CC', deduct.CC || 0);
+  const earned = Math.round((written + prevPure - cc.upr_pure) * 100) / 100;
+  const { rows: [cl] } = await client.query(
+    `SELECT COALESCE(SUM(round(d.mstl_nt)), 0)::bigint AS amt FROM ao_stl_close c
+       JOIN ao_stl_close_dtl d ON d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl
+      WHERE c.fstl = '1' AND rtrim(d.insure_kind) = '5111' AND c.dclose BETWEEN $1 AND $2`, [from, asof]);
+  const claims = Number(cl.amt);
+  const change = Math.round(earned - claims);
+  const prevBal = prev ? Number(prev.spr_balance) : 0;
+  return {
+    period, asof, lines, policies: cur.policies,
+    upr_total: lines.reduce((t, l) => t + l.upr, 0), prev_total: lines.reduce((t, l) => t + l.prev_upr, 0), prev_period: prev ? prev.period : null,
+    spr: { written, prev_upr_pure: prevPure, upr_pure: cc.upr_pure, earned, claims, change, prev_balance: prevBal, balance: prevBal + change, deduct: deduct.CC || 0 },
+  };
+}
+
+async function reserveRunOf(client, period) {
+  const { rows: [r] } = await client.query(`SELECT * FROM reserve_run WHERE period = $1 AND status = '有效'`, [period]);
+  return r ? { ...trimRow(r), id: Number(r.id), upr_total: Number(r.upr_total), spr_change: Number(r.spr_change), spr_balance: Number(r.spr_balance) } : null;
+}
+
+/** 已開立的準備金傳票與重算結果是否一致 */
+function reserveSame(run, c) {
+  if (!run) return false;
+  const a = Object.fromEntries(run.lines.map((l) => [l.prefix, [Number(l.upr), Number(l.prev_upr)]]));
+  return c.lines.every((l) => (a[l.prefix] || [0, 0])[0] === l.upr && (a[l.prefix] || [0, 0])[1] === l.prev_upr)
+    && Number(run.spr_change) === c.spr.change;
+}
+
+async function reservePreview(period) {
+  const client = await getPool().connect();
+  try {
+    const c = await reserveCompute(client, period);
+    const run = await reserveRunOf(client, period);
+    return { ...c, run, changed: run ? !reserveSame(run, c) : false, closed: (await closedSet(client)).has(period) };
+  } finally {
+    client.release();
+  }
+}
+
+/** 開立準備金傳票（月底日期）：收回上次提存、提存本月底；強制險特別準備淨變動 */
+async function reserveCreate(period, user) {
+  return tx(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('reserve_run'))");
+    if ((await closedSet(client)).has(period)) throw new DbError(409, `${period} 已結帳，不能再開立（已結帳月份的差異會併入下一次提存）`);
+    if (await reserveRunOf(client, period)) throw new DbError(409, `${period} 已開立準備金傳票；要重算請先作廢（未過帳）或沖正（已過帳）該傳票`);
+    const { rows: [later] } = await client.query(`SELECT period FROM reserve_run WHERE status = '有效' AND period > $1 LIMIT 1`, [period]);
+    if (later) throw new DbError(409, `已開立 ${later.period} 的準備金傳票，不能再開之前月份`);
+    const c = await reserveCompute(client, period);
+    const gl = await loadGl(client);
+    const lines = [];
+    for (const l of c.lines) {
+      if (!l.upr_code) { if (l.upr || l.prev_upr) throw new DbError(500, `險種 ${l.prefix} 未設定未滿期保費準備科目（gl_premium_map.upr_code）`); continue; }
+      if (l.prev_upr) {
+        lines.push({ account_code: l.upr_code, dr: l.prev_upr, cr: 0, ipolicy1: l.prefix, memo: `收回 ${c.prev_period} 未滿期保費準備－${l.label}` });
+        lines.push({ account_code: l.upr_rev_code, dr: 0, cr: l.prev_upr, ipolicy1: l.prefix, memo: `收回未滿期保費準備－${l.label}` });
+      }
+      if (l.upr) {
+        lines.push({ account_code: l.upr_exp_code, dr: l.upr, cr: 0, ipolicy1: l.prefix, memo: `提存未滿期保費準備－${l.label}` });
+        lines.push({ account_code: l.upr_code, dr: 0, cr: l.upr, ipolicy1: l.prefix, memo: `提存 ${period} 未滿期保費準備－${l.label}` });
+      }
+    }
+    const spr = c.spr.change;
+    if (spr) {
+      const exp = gl.map.SPR_EXP || '5221';
+      const liab = gl.map.SPR || '2221';
+      lines.push({ account_code: spr > 0 ? exp : liab, dr: Math.abs(spr), cr: 0, ipolicy1: 'CC', memo: spr > 0 ? '提存強制險特別準備' : '收回強制險特別準備' });
+      lines.push({ account_code: spr > 0 ? liab : exp, dr: 0, cr: Math.abs(spr), ipolicy1: 'CC', memo: '特別準備淨變動－強制汽車責任保險' });
+    }
+    if (!lines.length) throw new DbError(409, `${period} 沒有需要提存或收回的準備金`);
+    lines.forEach((l, i) => { l.line_no = i + 1; });
+    const total = lines.reduce((t, l) => t + l.dr, 0);
+    const { rows: [run] } = await client.query(
+      `INSERT INTO reserve_run (period, asof, lines, upr_total, prev_total, cc_upr_pure, spr_written, spr_earned, spr_claims, spr_change, spr_balance, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+      [period, c.asof, JSON.stringify(c.lines.map(({ prefix, label, policies, premium, upr, prev_upr }) => ({ prefix, label, policies, premium, upr, prev_upr }))),
+        c.upr_total, c.prev_total, c.spr.upr_pure, c.spr.written, c.spr.earned, c.spr.claims, spr, c.spr.balance, user || '']);
+    const no = await nextVoucherNo(client, c.asof);
+    await client.query(
+      `INSERT INTO gl_voucher (voucher_no, vdate, vtype, vkind, summary, total_dr, total_cr, doc_count, created_by)
+       VALUES ($1, $2, 'RESERVE', '轉帳傳票', $3, $4, $4, $5, $6)`,
+      [no, c.asof, `${roc(c.asof)} 準備金提存（未滿期保費準備${c.prev_total ? '收回／' : ''}提存、強制險特別準備）`, total, c.policies.length, user || '']);
+    for (const l of lines) {
+      await client.query(`INSERT INTO gl_voucher_line (voucher_no, line_no, account_code, dr, cr, ipolicy1, memo) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [no, l.line_no, l.account_code, l.dr, l.cr, l.ipolicy1, l.memo.slice(0, 100)]);
+    }
+    await client.query(`INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no) VALUES ($1, 'RESERVE', $2)`, [run.id, no]);
+    await client.query('UPDATE reserve_run SET voucher_no = $2 WHERE id = $1', [run.id, no]);
+    return { voucher_no: no, period, upr_total: c.upr_total, prev_total: c.prev_total, spr_change: spr, lines: lines.length };
+  });
+}
+
 module.exports = {
   DbError, getPool, taipeiToday, periodOf,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
   listPeriods, closePeriod, trialBalance, subledger,
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
+  reservePreview, reserveCreate,
   listRefundable, createRefund, cancelRefund, listRefunds,
   getCommit, listBrokers, saveBroker, saveAgent,
   previewStatements, createStatements, confirmStatement, payStatements, unpayStatement, voidStatement, listStatements, getStatement,

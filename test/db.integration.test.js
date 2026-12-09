@@ -126,6 +126,7 @@ test('財會整合流程', async () => {
   await acct('POST', { op: 'post', ...rng });
 
   // 月結
+  { const rs = await acct('POST', { op: 'reservecreate', period: period }); assert.strictEqual(rs.status, 200, JSON.stringify(rs.data)); await acct('POST', { op: 'post', nos: [rs.data.voucher_no] }); }
   close = await acct('POST', { op: 'close', period: rocToday.slice(0, 5) });
   assert.strictEqual(close.status, 200, JSON.stringify(close.data));
   assert.strictEqual(close.data.dr_total, close.data.cr_total);

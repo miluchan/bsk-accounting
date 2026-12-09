@@ -133,6 +133,7 @@ test('佣金立帳、對帳單、付款', async () => {
   assert.match(close.data.error, /出單 1、.*佣金 1、/);
   await acct('POST', { op: 'create', ...rng });
   await acct('POST', { op: 'post', ...rng });
+  { const rs = await acct('POST', { op: 'reservecreate', period: today.slice(0, 7) }); assert.strictEqual(rs.status, 200, JSON.stringify(rs.data)); await acct('POST', { op: 'post', nos: [rs.data.voucher_no] }); }
   close = await acct('POST', { op: 'close', period: today.slice(0, 7) });
   assert.strictEqual(close.status, 200, JSON.stringify(close.data));
 

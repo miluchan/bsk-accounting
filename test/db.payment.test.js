@@ -124,6 +124,7 @@ test('理賠付款整合流程', async () => {
   assert.match(close.data.error, /付款 1/);
   await acct('POST', { op: 'create', ...rng });
   await acct('POST', { op: 'post', ...rng });
+  { const rs = await acct('POST', { op: 'reservecreate', period: today.slice(0, 7) }); assert.strictEqual(rs.status, 200, JSON.stringify(rs.data)); await acct('POST', { op: 'post', nos: [rs.data.voucher_no] }); }
   close = await acct('POST', { op: 'close', period: today.slice(0, 7) });
   assert.strictEqual(close.status, 200, JSON.stringify(close.data));
   assert.strictEqual((await acct('GET', { op: 'sub', kind: 'AP' })).data.items.length, 0, '應付賠款付清');

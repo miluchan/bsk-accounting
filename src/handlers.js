@@ -243,6 +243,7 @@ const handlers = {
           if (body.pay_date && !f.pay_date) throw new HttpError(400, '退費日格式錯誤（民國 7 碼）');
           return ok(await db.createRefund(f, user.c));
         }
+        case 'reservecreate': return ok(await db.reserveCreate(period(body.period), user.c));
         case 'refundcancel':
           if (!Number(body.id)) throw new HttpError(400, '缺少退費單');
           if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入取消原因');
@@ -332,6 +333,7 @@ const handlers = {
         return ok(r);
       }
       case 'brokers': return ok(await db.listBrokers());
+      case 'reserve': return ok(await db.reservePreview(period(query.period)));
       case 'refundable': return ok(await db.listRefundable(txt(query.kw, 20)));
       case 'refunds': { const [f, t] = range(query, 366); return ok(await db.listRefunds(f, t, ['已退費', '已作廢'].includes(query.status) ? query.status : '')); }
       case 'stmtpreview': {

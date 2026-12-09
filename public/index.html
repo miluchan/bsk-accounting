@@ -23,6 +23,7 @@
   <button role="tab" data-tab="comm">佣金</button>
   <button role="tab" data-tab="stmt">佣金對帳單</button>
   <button role="tab" data-tab="broker">保經資料</button>
+  <button role="tab" data-tab="reserve">準備金</button>
   <button role="tab" data-tab="close">月結</button>
   <button role="tab" data-tab="trial">科目餘額表</button>
   <button role="tab" data-tab="sub">子帳</button>
@@ -154,6 +155,18 @@
     <h3 class="sec">保經業代檔 <small class="hint">業代代號＝保經業代登入代號；出單時依此帶出保經代號計佣</small></h3>
     <div class="bar"><button type="button" id="btnAgNew" class="primary">新增保經業代</button></div>
     <div id="agOut"></div>
+  </section>
+
+  <!-- 準備金 -->
+  <section id="tab-reserve" class="panel hidden">
+    <div class="bar">
+      <label>月份 <input id="rsMonth" class="d5" maxlength="5" inputmode="numeric"></label>
+      <button type="button" id="btnRsCalc">計算</button>
+      <button type="button" id="btnRsCreate" class="primary">開立準備金傳票</button>
+      <button type="button" id="btnRsCsv">匯出保單明細</button>
+    </div>
+    <p class="hint">月底計算（簽單保費基礎、總額、逐張按日）：未滿期保費＝淨保費 × 未到期天數 ÷ 保險期間天數；尚未生效全額；已退保／註銷為 0。全額沖回法：收回上次提存、提存本月底，傳票日期為月底。強制險特別準備＝本月滿期純保費 − 本月強制險已發生賠款（簡化算法，請精算確認）。每月要開立並過帳才能月結；開立後有出單或批改，請作廢（或沖正）後重開。</p>
+    <div id="rsOut"></div>
   </section>
 
   <!-- 月結 -->

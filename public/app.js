@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -720,6 +720,53 @@
     if (e.target.classList.contains('agEdit')) return agentForm(bkData.agents.find((a) => a.agent_code === e.target.dataset.code), false);
     if (e.target.classList.contains('agQuick')) { e.preventDefault(); agentForm({ agent_code: e.target.dataset.code, ibroker: '', name: e.target.dataset.name, mobile: '', email: '', active: true }, true); }
   });
+
+  // ═════════ 準備金 ═════════
+  $('rsMonth').value = rocP(today.slice(0, 7));
+  let rsData = null;
+  async function calcReserve() {
+    rsData = await get('reserve', { period: $('rsMonth').value.trim() });
+    const d = rsData;
+    const s = d.spr;
+    const run = d.run;
+    const head = `<div class="summary">
+      <div class="card"><small>月底</small><b>${rocShow(d.asof)}</b><small>${d.closed ? '已結帳' : '開放中'}</small></div>
+      <div class="card"><small>未滿期保費準備（本月底）</small><b>${num(d.upr_total)}</b><small>${d.policies.length} 張保單</small></div>
+      <div class="card"><small>收回${d.prev_period ? `（${rocP(d.prev_period)}）` : ''}</small><b>${num(d.prev_total)}</b><small>${d.prev_period ? '上次提存' : '第一次提存，無可收回'}</small></div>
+      <div class="card"><small>強制險特別準備淨變動</small><b>${num(s.change)}</b><small>餘額 ${num(s.balance)}</small></div>
+      <div class="card"><small>準備金傳票</small><b class="mono" style="font-size:14px">${run ? `<a href="#" class="rsV" data-no="${esc(run.voucher_no)}">${esc(run.voucher_no)}</a>` : '尚未開立'}</b>
+        <small class="${d.changed ? 'bad' : ''}">${run ? (d.changed ? '帳款已異動，請作廢或沖正後重開' : '與重算一致') : ''}</small></div></div>`;
+    $('rsOut').innerHTML = head + `<div class="wrap"><table class="t"><thead><tr><th>險種</th><th class="n">保單數</th><th class="n">淨簽單保費</th><th class="n">收回（上次提存）</th><th class="n">本月底未滿期保費</th><th class="n">本月淨提存</th><th>科目（準備／提存／收回）</th></tr></thead><tbody>
+      ${d.lines.map((l) => `<tr><td>${esc(l.prefix)} ${esc(l.label)}</td><td class="n">${l.policies}</td><td class="n">${num(l.premium)}</td><td class="n money">${nz(l.prev_upr)}</td>
+        <td class="n money"><b>${num(l.upr)}</b></td><td class="n">${num(l.upr - l.prev_upr)}</td><td class="mono"><small>${esc(l.upr_code || '')}／${esc(l.upr_exp_code || '')}／${esc(l.upr_rev_code || '')}</small></td></tr>`).join('')}
+      </tbody><tfoot><tr><td>合計</td><td class="n">${d.lines.reduce((t, l) => t + l.policies, 0)}</td><td class="n">${num(d.lines.reduce((t, l) => t + l.premium, 0))}</td>
+        <td class="n">${num(d.prev_total)}</td><td class="n">${num(d.upr_total)}</td><td class="n">${num(d.upr_total - d.prev_total)}</td><td></td></tr></tfoot></table></div>
+      <h3 class="sec">強制險特別準備（簡化算法）</h3>
+      <div class="wrap"><table class="t"><tbody>
+        <tr><td>本月簽單純保費（保費 − 每張扣除 ${num(s.deduct)}）</td><td class="n">${num(s.written)}</td></tr>
+        <tr><td>＋ 上月底未滿期純保費</td><td class="n">${num(s.prev_upr_pure)}</td></tr>
+        <tr><td>− 本月底未滿期純保費</td><td class="n">${num(s.upr_pure)}</td></tr>
+        <tr><td><b>＝ 本月滿期純保費</b></td><td class="n"><b>${num(s.earned)}</b></td></tr>
+        <tr><td>− 本月強制險已發生賠款（已決；未決賠款待未決模組）</td><td class="n">${num(s.claims)}</td></tr>
+        <tr><td><b>＝ 特別準備淨變動（正數提存／負數收回）</b></td><td class="n money"><b>${num(s.change)}</b></td></tr>
+        <tr><td>特別準備金餘額（上次 ${num(s.prev_balance)}）</td><td class="n">${num(s.balance)}</td></tr>
+      </tbody></table></div>
+      <p class="hint">保單明細請按「匯出保單明細」。</p>`;
+  }
+  $('btnRsCalc').onclick = (e) => busy(e.target, calcReserve);
+  $('btnRsCreate').onclick = (e) => busy(e.target, async () => {
+    if (!rsData || rsData.period !== (/^\d{5}$/.test($('rsMonth').value.trim()) ? `${Number($('rsMonth').value.slice(0, 3)) + 1911}-${$('rsMonth').value.slice(3)}` : '')) await calcReserve();
+    if (!confirm(`開立 ${$('rsMonth').value} 準備金傳票（日期 ${rocShow(rsData.asof)}）？\n收回 ${num(rsData.prev_total)}、提存 ${num(rsData.upr_total)}、強制險特別準備 ${num(rsData.spr.change)}`)) return;
+    const r = await post({ op: 'reservecreate', period: $('rsMonth').value.trim() });
+    toast(`已開立準備金傳票 ${r.voucher_no}，請到「傳票管理」過帳`);
+    await calcReserve();
+  });
+  $('btnRsCsv').onclick = () => {
+    if (!rsData) return toast('請先計算', true);
+    csv(`未滿期保費明細_${rocP(rsData.period)}.csv`, [['保單號碼', '險種', '始期', '終期', '淨簽單保費', '未滿期保費', '強制險未滿期純保費', '已退保／註銷'],
+      ...rsData.policies.map((p) => [p.ipolicy1, p.prefix, roc(p.dbegin || ''), roc(p.dend || ''), p.premium, p.upr, p.prefix === 'CC' ? p.upr_pure : '', p.terminated ? 'Y' : ''])]);
+  };
+  $('rsOut').addEventListener('click', (e) => { if (e.target.classList.contains('rsV')) { e.preventDefault(); openVoucher(e.target.dataset.no); } });
 
   // ═════════ 月結 ═════════
   $('pMonth').value = rocP(today.slice(0, 7));
