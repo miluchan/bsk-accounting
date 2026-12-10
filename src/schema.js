@@ -182,4 +182,30 @@ CREATE TABLE IF NOT EXISTS reserve_run (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS reserve_run_u1 ON reserve_run (period) WHERE status = '有效';
+
+-- ═════════ 賠款準備（未決賠款準備：已報未付＋未報 IBNR；全額沖回法）═════════
+INSERT INTO gl_accounts (code, name, category, dc) VALUES
+  ('2231', '賠款準備－火災保險',             '負債', 'C'),
+  ('2232', '賠款準備－強制汽車責任保險',     '負債', 'C'),
+  ('2233', '賠款準備－任意汽車保險',         '負債', 'C'),
+  ('2234', '賠款準備－旅行平安保險',         '負債', 'C'),
+  ('4231', '收回賠款準備－火災保險',         '收入', 'C'),
+  ('4232', '收回賠款準備－強制汽車責任保險', '收入', 'C'),
+  ('4233', '收回賠款準備－任意汽車保險',     '收入', 'C'),
+  ('4234', '收回賠款準備－旅行平安保險',     '收入', 'C'),
+  ('5231', '提存賠款準備－火災保險',         '費用', 'D'),
+  ('5232', '提存賠款準備－強制汽車責任保險', '費用', 'D'),
+  ('5233', '提存賠款準備－任意汽車保險',     '費用', 'D'),
+  ('5234', '提存賠款準備－旅行平安保險',     '費用', 'D')
+ON CONFLICT (code) DO NOTHING;
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS os_code VARCHAR(10);       -- 賠款準備（負債）
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS os_exp_code VARCHAR(10);   -- 提存
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS os_rev_code VARCHAR(10);   -- 收回
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS ibnr_rate NUMERIC(6,4);    -- 未報賠款（IBNR）＝當月滿期保費 × 比率（暫定，請精算訂定）
+UPDATE gl_premium_map SET
+  os_code = CASE prefix WHEN 'PF' THEN '2231' WHEN 'CC' THEN '2232' WHEN 'AC' THEN '2233' WHEN 'TA' THEN '2234' END,
+  os_exp_code = CASE prefix WHEN 'PF' THEN '5231' WHEN 'CC' THEN '5232' WHEN 'AC' THEN '5233' WHEN 'TA' THEN '5234' END,
+  os_rev_code = CASE prefix WHEN 'PF' THEN '4231' WHEN 'CC' THEN '4232' WHEN 'AC' THEN '4233' WHEN 'TA' THEN '4234' END
+ WHERE os_code IS NULL AND prefix IN ('PF', 'CC', 'AC', 'TA');
+UPDATE gl_premium_map SET ibnr_rate = CASE prefix WHEN 'CC' THEN 0.05 WHEN 'AC' THEN 0.05 ELSE 0.02 END WHERE ibnr_rate IS NULL;
 `;

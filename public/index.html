@@ -163,9 +163,9 @@
       <label>月份 <input id="rsMonth" class="d5" maxlength="5" inputmode="numeric"></label>
       <button type="button" id="btnRsCalc">計算</button>
       <button type="button" id="btnRsCreate" class="primary">開立準備金傳票</button>
-      <button type="button" id="btnRsCsv">匯出保單明細</button>
+      <button type="button" id="btnRsCsv">匯出明細</button>
     </div>
-    <p class="hint">月底計算（簽單保費基礎、總額、逐張按日）：未滿期保費＝淨保費 × 未到期天數 ÷ 保險期間天數；尚未生效全額；已退保／註銷為 0。全額沖回法：收回上次提存、提存本月底，傳票日期為月底。強制險特別準備＝本月滿期純保費 − 本月強制險已發生賠款（簡化算法，請精算確認）。每月要開立並過帳才能月結；開立後有出單或批改，請作廢（或沖正）後重開。</p>
+    <p class="hint">月底計算（簽單保費基礎、總額、逐張按日）：未滿期保費＝淨保費 × 未到期天數 ÷ 保險期間天數；尚未生效全額；已退保／註銷為 0。全額沖回法：收回上次提存、提存本月底，傳票日期為月底。賠款準備＝已報未付（理賠系統預估確立）＋未報 IBNR（當月滿期保費 × 比率），同樣全額沖回。強制險特別準備＝本月滿期純保費 − 本月強制險已發生賠款（已決＋未決增減；簡化算法，請精算確認）。每月要開立並過帳才能月結；開立後有出單或批改，請作廢（或沖正）後重開。</p>
     <div id="rsOut"></div>
   </section>
 

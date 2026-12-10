@@ -1169,7 +1169,7 @@ const U = require('./upr');
 async function reserveReady(client) {
   const { rows: [r] } = await client.query(
     `SELECT to_regclass('public.reserve_run') IS NOT NULL AS run, to_regclass('public.ao_endorse') IS NOT NULL AS endorse,
-            to_regclass('public.refund_param') IS NOT NULL AS param`);
+            to_regclass('public.refund_param') IS NOT NULL AS param, to_regclass('public.ao_claim_reserve_log') IS NOT NULL AS os`);
   return r;
 }
 
@@ -1195,15 +1195,37 @@ async function reserveCompute(client, period) {
     const { rows: pr } = await client.query(`SELECT prefix, deduct_amt FROM refund_param WHERE deduct_amt > 0`);
     for (const x of pr) deduct[x.prefix.trim()] = Number(x.deduct_amt);
   }
-  const { rows: maps } = await client.query('SELECT prefix, label, upr_code, upr_exp_code, upr_rev_code FROM gl_premium_map ORDER BY prefix');
+  const { rows: maps } = await client.query(
+    'SELECT prefix, label, upr_code, upr_exp_code, upr_rev_code, os_code, os_exp_code, os_rev_code, ibnr_rate FROM gl_premium_map ORDER BY prefix');
   const cur = U.computeUpr(rows, terms, asof, deduct);
+  const prevUpr = U.computeUpr(rows, terms, prevEnd, deduct);
+  // 已報未付：各案各險類在月底當時的預估（未決賠款檔異動紀錄重建）
+  const osAt = async (d) => {
+    if (!ok.os) return [];
+    const { rows: o } = await client.query(
+      `SELECT DISTINCT ON (l.iclaim, l.insure_kind) l.iclaim, l.insure_kind, l.mest, l.status, l.dchange, r.ipolicy1, r.description, r.dreport
+         FROM ao_claim_reserve_log l LEFT JOIN ao_claim_reserve r ON r.iclaim = l.iclaim AND r.insure_kind = l.insure_kind
+        WHERE l.dchange <= $1 ORDER BY l.iclaim, l.insure_kind, l.dchange DESC, l.id DESC`, [d]);
+    return o.filter((x) => x.status.trim() === '未決' && Number(x.mest) > 0)
+      .map((x) => ({ iclaim: x.iclaim.trim(), kind: x.insure_kind.trim(), amount: Number(x.mest), dchange: x.dchange, ipolicy1: (x.ipolicy1 || '').trim(), description: (x.description || '').trim(), dreport: x.dreport }));
+  };
+  const osCur = await osAt(asof);
+  const osSum = (list, prefix) => list.filter((x) => x.kind === prefix).reduce((t, x) => t + x.amount, 0);
+  const writtenOf = (prefix) => rows.filter((r) => r.ipolicy1.startsWith(prefix) && r.dplyend >= from && r.dplyend <= asof).reduce((t, r) => t + Number(r.mprem_nt), 0);
   const { rows: [prev] } = await client.query(
     `SELECT * FROM reserve_run WHERE status = '有效' AND period < $1 ORDER BY period DESC LIMIT 1`, [period]);
-  const prevLines = Object.fromEntries((prev ? prev.lines : []).map((l) => [l.prefix, Number(l.upr)]));
+  const prevLines = Object.fromEntries((prev ? prev.lines : []).map((l) => [l.prefix, l]));
   const lines = maps.map((m) => {
-    const b = cur.byPrefix[m.prefix.trim()] || { policies: 0, premium: 0, upr: 0, upr_pure: 0 };
-    return { prefix: m.prefix.trim(), label: m.label.trim(), upr_code: m.upr_code, upr_exp_code: m.upr_exp_code, upr_rev_code: m.upr_rev_code,
-      policies: b.policies, premium: b.premium, upr: b.upr, prev_upr: prevLines[m.prefix.trim()] || 0 };
+    const px = m.prefix.trim();
+    const b = cur.byPrefix[px] || { policies: 0, premium: 0, upr: 0, upr_pure: 0 };
+    const pb = prevUpr.byPrefix[px] || { upr: 0 };
+    const pl = prevLines[px] || {};
+    const earned = Math.round(writtenOf(px) + pb.upr - b.upr);
+    const rate = Number(m.ibnr_rate) || 0;
+    return { prefix: px, label: m.label.trim(), upr_code: m.upr_code, upr_exp_code: m.upr_exp_code, upr_rev_code: m.upr_rev_code,
+      os_code: m.os_code, os_exp_code: m.os_exp_code, os_rev_code: m.os_rev_code, ibnr_rate: rate,
+      policies: b.policies, premium: b.premium, upr: b.upr, prev_upr: Number(pl.upr || 0),
+      earned, os: osSum(osCur, px), ibnr: Math.max(0, Math.round(earned * rate)), prev_os: Number(pl.os || 0), prev_ibnr: Number(pl.ibnr || 0) };
   });
   // 強制險特別準備
   const cc = cur.byPrefix.CC || { upr_pure: 0 };
@@ -1215,13 +1237,28 @@ async function reserveCompute(client, period) {
     `SELECT COALESCE(SUM(round(d.mstl_nt)), 0)::bigint AS amt FROM ao_stl_close c
        JOIN ao_stl_close_dtl d ON d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl
       WHERE c.fstl = '1' AND rtrim(d.insure_kind) = '5111' AND c.dclose BETWEEN $1 AND $2`, [from, asof]);
-  const claims = Number(cl.amt);
+  // 強制險已發生賠款＝本月結案（已決）＋未決賠款準備（已報＋未報）增減
+  const ccLine = lines.find((l) => l.prefix === 'CC') || { os: 0, ibnr: 0 };
+  let prevCcOs = 0;
+  let prevCcIbnr = 0;
+  if (prevRunIsLastMonth) {
+    const pl = prevLines.CC || {};
+    prevCcOs = Number(pl.os || 0);
+    prevCcIbnr = Number(pl.ibnr || 0);
+  } else {
+    prevCcOs = osSum(await osAt(prevEnd), 'CC');
+  }
+  const paidClaims = Number(cl.amt);
+  const claims = paidClaims + (ccLine.os - prevCcOs) + (ccLine.ibnr - prevCcIbnr);
   const change = Math.round(earned - claims);
   const prevBal = prev ? Number(prev.spr_balance) : 0;
   return {
     period, asof, lines, policies: cur.policies,
     upr_total: lines.reduce((t, l) => t + l.upr, 0), prev_total: lines.reduce((t, l) => t + l.prev_upr, 0), prev_period: prev ? prev.period : null,
-    spr: { written, prev_upr_pure: prevPure, upr_pure: cc.upr_pure, earned, claims, change, prev_balance: prevBal, balance: prevBal + change, deduct: deduct.CC || 0 },
+    os_total: lines.reduce((t, l) => t + l.os + l.ibnr, 0), prev_os_total: lines.reduce((t, l) => t + l.prev_os + l.prev_ibnr, 0),
+    claims_os: osCur,
+    spr: { written, prev_upr_pure: prevPure, upr_pure: cc.upr_pure, earned, claims, paid_claims: paidClaims, os_change: ccLine.os - prevCcOs,
+      ibnr_change: ccLine.ibnr - prevCcIbnr, change, prev_balance: prevBal, balance: prevBal + change, deduct: deduct.CC || 0 },
   };
 }
 
@@ -1233,9 +1270,9 @@ async function reserveRunOf(client, period) {
 /** 已開立的準備金傳票與重算結果是否一致 */
 function reserveSame(run, c) {
   if (!run) return false;
-  const a = Object.fromEntries(run.lines.map((l) => [l.prefix, [Number(l.upr), Number(l.prev_upr)]]));
-  return c.lines.every((l) => (a[l.prefix] || [0, 0])[0] === l.upr && (a[l.prefix] || [0, 0])[1] === l.prev_upr)
-    && Number(run.spr_change) === c.spr.change;
+  const k = (l) => ['upr', 'prev_upr', 'os', 'ibnr', 'prev_os', 'prev_ibnr'].map((f) => Number(l[f] || 0)).join('|');
+  const a = Object.fromEntries(run.lines.map((l) => [l.prefix, k(l)]));
+  return c.lines.every((l) => (a[l.prefix] || '0|0|0|0|0|0') === k(l)) && Number(run.spr_change) === c.spr.change;
 }
 
 async function reservePreview(period) {
@@ -1271,6 +1308,21 @@ async function reserveCreate(period, user) {
         lines.push({ account_code: l.upr_code, dr: 0, cr: l.upr, ipolicy1: l.prefix, memo: `提存 ${period} 未滿期保費準備－${l.label}` });
       }
     }
+    // 賠款準備（已報未付、未報 IBNR）：收回上次、提存本月底
+    for (const l of c.lines) {
+      const parts = [['已報未付', l.prev_os, l.os], ['未報（IBNR）', l.prev_ibnr, l.ibnr]];
+      if (!l.os_code) { if (l.os || l.ibnr || l.prev_os || l.prev_ibnr) throw new DbError(500, `險種 ${l.prefix} 未設定賠款準備科目（gl_premium_map.os_code）`); continue; }
+      for (const [nm, prevAmt] of parts) {
+        if (!prevAmt) continue;
+        lines.push({ account_code: l.os_code, dr: prevAmt, cr: 0, ipolicy1: l.prefix, memo: `收回 ${c.prev_period} 賠款準備（${nm}）－${l.label}` });
+        lines.push({ account_code: l.os_rev_code, dr: 0, cr: prevAmt, ipolicy1: l.prefix, memo: `收回賠款準備（${nm}）－${l.label}` });
+      }
+      for (const [nm, , amt] of parts) {
+        if (!amt) continue;
+        lines.push({ account_code: l.os_exp_code, dr: amt, cr: 0, ipolicy1: l.prefix, memo: `提存賠款準備（${nm}）－${l.label}` });
+        lines.push({ account_code: l.os_code, dr: 0, cr: amt, ipolicy1: l.prefix, memo: `提存 ${period} 賠款準備（${nm}）－${l.label}` });
+      }
+    }
     const spr = c.spr.change;
     if (spr) {
       const exp = gl.map.SPR_EXP || '5221';
@@ -1284,13 +1336,14 @@ async function reserveCreate(period, user) {
     const { rows: [run] } = await client.query(
       `INSERT INTO reserve_run (period, asof, lines, upr_total, prev_total, cc_upr_pure, spr_written, spr_earned, spr_claims, spr_change, spr_balance, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
-      [period, c.asof, JSON.stringify(c.lines.map(({ prefix, label, policies, premium, upr, prev_upr }) => ({ prefix, label, policies, premium, upr, prev_upr }))),
+      [period, c.asof, JSON.stringify(c.lines.map(({ prefix, label, policies, premium, upr, prev_upr, earned, os, ibnr, prev_os, prev_ibnr }) =>
+        ({ prefix, label, policies, premium, upr, prev_upr, earned, os, ibnr, prev_os, prev_ibnr }))),
         c.upr_total, c.prev_total, c.spr.upr_pure, c.spr.written, c.spr.earned, c.spr.claims, spr, c.spr.balance, user || '']);
     const no = await nextVoucherNo(client, c.asof);
     await client.query(
       `INSERT INTO gl_voucher (voucher_no, vdate, vtype, vkind, summary, total_dr, total_cr, doc_count, created_by)
        VALUES ($1, $2, 'RESERVE', '轉帳傳票', $3, $4, $4, $5, $6)`,
-      [no, c.asof, `${roc(c.asof)} 準備金提存（未滿期保費準備${c.prev_total ? '收回／' : ''}提存、強制險特別準備）`, total, c.policies.length, user || '']);
+      [no, c.asof, `${roc(c.asof)} 準備金提存（未滿期保費準備、賠款準備${c.prev_total || c.prev_os_total ? '收回／' : ''}提存、強制險特別準備）`, total, c.policies.length, user || '']);
     for (const l of lines) {
       await client.query(`INSERT INTO gl_voucher_line (voucher_no, line_no, account_code, dr, cr, ipolicy1, memo) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         [no, l.line_no, l.account_code, l.dr, l.cr, l.ipolicy1, l.memo.slice(0, 100)]);

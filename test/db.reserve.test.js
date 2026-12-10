@@ -50,7 +50,7 @@ test('準備金提存', async () => {
   assert.strictEqual(pv.prev_total, 0, '第一次提存，沒有可收回的');
   const pure = Math.round(1060.2 * unexp / total * 100) / 100;
   assert.strictEqual(pv.spr.upr_pure, pure);
-  assert.strictEqual(pv.spr.change, Math.round(1060.2 - pure));
+  assert.strictEqual(pv.spr.change, Math.round(1060.2 - pure - L.CC.ibnr), '滿期純保費 − IBNR 增加');
   assert.strictEqual(pv.policies.length, 3);
 
   // 月結前檢查：沒開準備金傳票
