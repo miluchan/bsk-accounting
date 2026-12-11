@@ -62,10 +62,9 @@ INSERT INTO gl_accounts (code, name, category, dc) VALUES
   ('2171', '代扣稅款', '負債', 'C')
 ON CONFLICT (code) DO NOTHING;
 INSERT INTO gl_account_map (map_key, account_code, note) VALUES
-  ('TAX_EXP', '5191', '營業稅（保費外加、公司負擔）'),
+  ('TAX_EXP', '5191', '營業稅（整期計算、公司負擔）'),
   ('WHT', '2171', '代扣稅款')
 ON CONFLICT (map_key) DO NOTHING;
-UPDATE gl_account_map SET note = '應付營業稅（保費外加）' WHERE map_key = 'TAX';
 
 -- 佣金對帳單（＝佣金帳款檔彙計單號 igroup）：已彙計 → 已確認 → 已付款（立銀存支出）→ 佣金付款傳票；未付款可作廢
 CREATE TABLE IF NOT EXISTS comm_stmt (
@@ -208,4 +207,33 @@ UPDATE gl_premium_map SET
   os_rev_code = CASE prefix WHEN 'PF' THEN '4231' WHEN 'CC' THEN '4232' WHEN 'AC' THEN '4233' WHEN 'TA' THEN '4234' END
  WHERE os_code IS NULL AND prefix IN ('PF', 'CC', 'AC', 'TA');
 UPDATE gl_premium_map SET ibnr_rate = CASE prefix WHEN 'CC' THEN 0.05 WHEN 'AC' THEN 0.05 ELSE 0.02 END WHERE ibnr_rate IS NULL;
+-- ═════════ 營業稅（產物保險業：整期計算，每二個月一期）═════════
+-- 銷售額＝應稅保費收入（不含強制汽車責任保險）＋再保費收入＋佣金手續費收入 − 分出保費 − 自留賠款（不扣強制險賠款）
+UPDATE gl_account_map SET note = '應付營業稅' WHERE map_key = 'TAX';
+UPDATE gl_account_map SET note = '營業稅（整期計算、公司負擔）' WHERE map_key = 'TAX_EXP';
+CREATE TABLE IF NOT EXISTS vat_run (
+  id             BIGSERIAL   PRIMARY KEY,
+  period         CHAR(7)     NOT NULL,                 -- 申報期起月 YYYY-MM（1、3、5、7、9、11 月）
+  pfrom          DATE        NOT NULL,
+  pto            DATE        NOT NULL,                 -- 期末（雙月月底）＝營業稅傳票日期
+  status         VARCHAR(4)  NOT NULL DEFAULT '有效',  -- 有效 / 作廢
+  lines          JSONB       NOT NULL,                 -- 各險種 { prefix, label, rate, premium, taxable }
+  premium        NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 應稅保費收入
+  exempt         NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 強制險保費（不列銷售額）
+  reins_in       NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 再保費收入（尚無再保，0）
+  commission_in  NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 佣金手續費收入（0）
+  ceded          NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 分出保費（0）
+  claims         NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 自留賠款（不含強制險賠款）
+  sales          NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 銷售額
+  tax            NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 應納稅額
+  booked         NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 本期已計提（舊版出單逐張計提）
+  adjust         NUMERIC(16,0) NOT NULL DEFAULT 0,     -- 本期營業稅傳票金額＝稅額 − 已計提
+  voucher_no     VARCHAR(16),
+  pay_date       DATE,
+  pay_voucher_no VARCHAR(16),
+  bank_txn_id    BIGINT,
+  created_by     VARCHAR(10) NOT NULL DEFAULT '',
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS vat_run_u1 ON vat_run (period) WHERE status = '有效';
 `;

@@ -286,11 +286,22 @@ async function releaseSources(client, no) {
   await client.query('UPDATE claim_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   const { rows: [t] } = await client.query(
     `SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt,
-            to_regclass('public.refund_pay') IS NOT NULL AS refund, to_regclass('public.reserve_run') IS NOT NULL AS reserve`);
+            to_regclass('public.refund_pay') IS NOT NULL AS refund, to_regclass('public.reserve_run') IS NOT NULL AS reserve,
+            to_regclass('public.vat_run') IS NOT NULL AS vat`);
   if (t.commit) await client.query(`UPDATE ao_commit SET iacc = '', dacc = NULL WHERE iacc = $1`, [no]);
   if (t.stmt) await client.query('UPDATE comm_stmt SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   if (t.refund) await client.query('UPDATE refund_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   if (t.reserve) await client.query(`UPDATE reserve_run SET status = '作廢' WHERE voucher_no = $1`, [no]);
+  if (t.vat) {
+    const { rows: paid } = await client.query(`SELECT pay_voucher_no FROM vat_run WHERE voucher_no = $1 AND status = '有效' AND pay_voucher_no IS NOT NULL`, [no]);
+    if (paid.length) throw new DbError(409, `這一期營業稅已繳納（傳票 ${paid[0].pay_voucher_no.trim()}），請先作廢或沖正繳稅傳票`);
+    await client.query(`UPDATE vat_run SET status = '作廢' WHERE voucher_no = $1`, [no]);
+    const { rows: pv } = await client.query('SELECT id, bank_txn_id FROM vat_run WHERE pay_voucher_no = $1', [no]);
+    for (const r of pv) {
+      await client.query('UPDATE vat_run SET pay_date = NULL, pay_voucher_no = NULL, bank_txn_id = NULL WHERE id = $1', [r.id]);
+      if (r.bank_txn_id) await client.query('DELETE FROM bank_txn WHERE id = $1', [r.bank_txn_id]);
+    }
+  }
   // 銀行存款檔：沖銷時建立的存入、付款時建立的支出 → 清除傳票號碼；開傳票時補建的存入（舊資料）→ 刪除，下次開立會再補建
   await client.query(`UPDATE bank_txn SET voucher_no = NULL WHERE voucher_no = $1 AND (suspense_id IS NOT NULL OR dc = 'C')`, [no]);
   await client.query(`DELETE FROM bank_txn WHERE voucher_no = $1 AND suspense_id IS NULL AND dc = 'D'`, [no]);
@@ -321,6 +332,9 @@ async function reverseVoucher(no, reason, user) {
     if (v.vtype === 'REVERSAL') throw new DbError(409, '沖正傳票不能再沖正');
     if (v.vtype === 'RESERVE' && (await closedSet(client)).has(periodOf(v.vdate))) {
       throw new DbError(409, '已結帳月份的準備金傳票不能沖正（差異會在下個月全額沖回、重新提存時自動更正）');
+    }
+    if (v.vtype === 'VAT' && (await closedSet(client)).has(periodOf(v.vdate))) {
+      throw new DbError(409, '已結帳的營業稅傳票不能沖正（申報後的更正請依稅捐機關規定另行處理）');
     }
     const day = taipeiToday();
     await assertOpen(client, day, '開立沖正傳票');
@@ -397,6 +411,15 @@ async function closePeriod(period, user) {
       if (!run) throw new DbError(409, `${period} 還沒開立準備金傳票（未滿期保費準備、強制險特別準備），請到「準備金」作業開立`);
       if (!reserveSame(run, await reserveCompute(client, period))) {
         throw new DbError(409, `${period} 準備金傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）準備金傳票 ${run.voucher_no} 後重開`);
+      }
+    }
+    // 營業稅：雙月（申報期末）要開立營業稅傳票，且與重算結果一致
+    if (Number(period.slice(5)) % 2 === 0 && (await vatReady(client))) {
+      const vp = `${period.slice(0, 5)}${String(Number(period.slice(5)) - 1).padStart(2, '0')}`;
+      const run = await vatRunOf(client, vp);
+      if (!run) throw new DbError(409, `${period} 是營業稅申報期末，請先到「營業稅」作業開立 ${vp} 期營業稅傳票`);
+      if (!vatSame(run, await vatCompute(client, vp))) {
+        throw new DbError(409, `營業稅傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）營業稅傳票 ${run.voucher_no || ''} 後重開`);
       }
     }
     const { rows: [t] } = await client.query(
@@ -1354,6 +1377,177 @@ async function reserveCreate(period, user) {
   });
 }
 
+// ═════════ 營業稅（整期計算，每二個月一期）═════════
+const VAT_RATE = 0.05;
+const CC_CLAIM_CODE = '5111';   // 強制汽車責任保險賠款：不從銷售額扣除（待會計師確認）
+
+/** 申報期：起月須為單月（1、3、5、7、9、11），回傳 { period, from, to } */
+function vatPeriod(period) {
+  const m = Number(period.slice(5, 7));
+  if (m % 2 === 0) throw new DbError(400, '營業稅申報期為每二個月一期，請輸入單月（1、3、5、7、9、11 月）');
+  const end = `${period.slice(0, 5)}${String(m + 1).padStart(2, '0')}`;
+  return { period, from: `${period}-01`, to: U.monthEnd(end), end };
+}
+
+async function vatReady(client) {
+  const { rows: [r] } = await client.query("SELECT to_regclass('public.vat_run') IS NOT NULL AS ok");
+  return r.ok;
+}
+
+/** 計算某申報期的銷售額與稅額（不寫入） */
+async function vatCompute(client, period) {
+  if (!(await vatReady(client))) throw new DbError(409, '營業稅資料表尚未建立，請先執行財會 /api/init');
+  const p = vatPeriod(period);
+  const { rows: maps } = await client.query('SELECT prefix, label, tax_rate FROM gl_premium_map ORDER BY prefix');
+  const { rows: prem } = await client.query(
+    `SELECT substring(rtrim(ipolicy1) from '^[A-Z]+') AS prefix, count(*)::int AS n, COALESCE(SUM(mprem_nt), 0)::bigint AS amt
+       FROM ao_plyedr_prem WHERE ftype IN ('P', 'E', '1', '5') AND mprem_nt <> 0 AND dplyend BETWEEN $1 AND $2 GROUP BY 1`, [p.from, p.to]);
+  const byPx = Object.fromEntries(prem.map((r) => [r.prefix, r]));
+  const lines = maps.map((m) => {
+    const px = m.prefix.trim();
+    const r = byPx[px] || { n: 0, amt: 0 };
+    const rate = Number(m.tax_rate);
+    return { prefix: px, label: m.label.trim(), rate, rows: r.n, premium: Number(r.amt), taxable: rate > 0 };
+  });
+  const unknown = prem.filter((r) => !maps.some((m) => m.prefix.trim() === r.prefix));
+  if (unknown.length) throw new DbError(500, `險種 ${unknown.map((r) => r.prefix).join('、')} 未設定保費對照（gl_premium_map）`);
+  const premium = lines.filter((l) => l.taxable).reduce((t, l) => t + l.premium, 0);
+  const exempt = lines.filter((l) => !l.taxable).reduce((t, l) => t + l.premium, 0);
+  const { rows: cl } = await client.query(
+    `SELECT rtrim(d.insure_kind) AS kind, count(DISTINCT c.iclose)::int AS n, COALESCE(SUM(round(d.mstl_nt)), 0)::bigint AS amt
+       FROM ao_stl_close c JOIN ao_stl_close_dtl d ON d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl
+      WHERE c.fstl = '1' AND d.mstl_nt > 0 AND c.dclose BETWEEN $1 AND $2 GROUP BY 1 ORDER BY 1`, [p.from, p.to]);
+  const claimLines = cl.map((r) => ({ kind: r.kind, cases: r.n, amount: Number(r.amt), deduct: r.kind !== CC_CLAIM_CODE }));
+  const claims = claimLines.filter((x) => x.deduct).reduce((t, x) => t + x.amount, 0);
+  const reinsIn = 0;
+  const commissionIn = 0;
+  const ceded = 0;
+  const raw = premium + reinsIn + commissionIn - ceded - claims;
+  const sales = Math.max(0, raw);
+  const tax = Math.round(sales * VAT_RATE);
+  // 本期已計提：營業稅科目在期間內的淨借方（不含營業稅傳票本身；沖正傳票算在原傳票的日期與類別）
+  const gl = await loadGl(client);
+  const taxExp = gl.map.TAX_EXP || '5191';
+  const { rows: [b] } = await client.query(
+    `SELECT COALESCE(SUM(l.dr - l.cr), 0)::bigint AS amt
+       FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+       LEFT JOIN gl_voucher o ON o.voucher_no = v.reversal_of
+      WHERE l.account_code = $3 AND v.status <> '已作廢'
+        AND COALESCE(o.vtype, v.vtype) <> 'VAT' AND COALESCE(o.vdate, v.vdate) BETWEEN $1 AND $2`, [p.from, p.to, taxExp]);
+  const booked = Number(b.amt);
+  return { ...p, rate: VAT_RATE, lines, premium, exempt, reins_in: reinsIn, commission_in: commissionIn, ceded, claims, claim_lines: claimLines,
+    raw_sales: raw, sales, tax, booked, adjust: tax - booked, tax_code: taxExp, tax_ap: gl.map.TAX || '2131' };
+}
+
+async function vatRunOf(client, period) {
+  const { rows: [r] } = await client.query(`SELECT * FROM vat_run WHERE period = $1 AND status = '有效'`, [period]);
+  if (!r) return null;
+  const n = (k) => Number(r[k]);
+  return { ...trimRow(r), id: Number(r.id), premium: n('premium'), exempt: n('exempt'), claims: n('claims'), sales: n('sales'), tax: n('tax'),
+    booked: n('booked'), adjust: n('adjust'), bank_txn_id: r.bank_txn_id == null ? null : Number(r.bank_txn_id) };
+}
+
+const vatSame = (run, c) => !!run && run.tax === c.tax && run.booked === c.booked && run.sales === c.sales;
+
+async function vatPreview(period) {
+  const client = await getPool().connect();
+  try {
+    const c = await vatCompute(client, period);
+    const run = await vatRunOf(client, period);
+    const closed = await closedSet(client);
+    return { ...c, run, changed: run ? !vatSame(run, c) : false, closed: closed.has(c.end) };
+  } finally {
+    client.release();
+  }
+}
+
+async function listVatRuns() {
+  const client = await getPool().connect();
+  try {
+    if (!(await vatReady(client))) return [];
+    const { rows } = await client.query(`SELECT period FROM vat_run WHERE status = '有效' ORDER BY period DESC LIMIT 60`);
+    const out = [];
+    for (const r of rows) out.push(await vatRunOf(client, r.period.trim()));
+    return out;
+  } finally {
+    client.release();
+  }
+}
+
+async function insertVoucher(client, { vdate, vtype, vkind, summary, lines, user, docs = 1 }) {
+  lines.forEach((l, i) => { l.line_no = i + 1; });
+  const total = lines.reduce((t, l) => t + l.dr, 0);
+  const no = await nextVoucherNo(client, vdate);
+  await client.query(
+    `INSERT INTO gl_voucher (voucher_no, vdate, vtype, vkind, summary, total_dr, total_cr, doc_count, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)`, [no, vdate, vtype, vkind, summary.slice(0, 100), total, docs, user || '']);
+  for (const l of lines) {
+    await client.query(`INSERT INTO gl_voucher_line (voucher_no, line_no, account_code, dr, cr, ipolicy1, memo) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [no, l.line_no, l.account_code, l.dr, l.cr, l.ipolicy1 || '', String(l.memo || '').slice(0, 100)]);
+  }
+  return no;
+}
+
+/** 開立營業稅傳票（期末日）：借 營業稅／貸 應付營業稅＝本期稅額 − 已計提（負數借貸相反）；稅額為 0 也留紀錄 */
+async function vatCreate(period, user) {
+  return tx(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('vat_run'))");
+    const c = await vatCompute(client, period);
+    if ((await closedSet(client)).has(c.end)) throw new DbError(409, `${c.end} 已結帳，不能再開立 ${period} 期營業稅傳票`);
+    const old = await vatRunOf(client, period);
+    if (old && (old.voucher_no || old.pay_voucher_no)) throw new DbError(409, `${period} 期已開立營業稅傳票；要重算請先作廢（未過帳）或沖正（已過帳）該傳票`);
+    if (old) await client.query(`UPDATE vat_run SET status = '作廢' WHERE id = $1`, [old.id]);   // 不需傳票的紀錄（調整 0）直接重算
+    const { rows: [later] } = await client.query(`SELECT period FROM vat_run WHERE status = '有效' AND period > $1 LIMIT 1`, [period]);
+    if (later) throw new DbError(409, `已開立 ${later.period} 期營業稅，不能再開之前的期別`);
+    const { rows: [run] } = await client.query(
+      `INSERT INTO vat_run (period, pfrom, pto, lines, premium, exempt, reins_in, commission_in, ceded, claims, sales, tax, booked, adjust, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
+      [period, c.from, c.to, JSON.stringify({ premium: c.lines, claims: c.claim_lines }), c.premium, c.exempt, c.reins_in, c.commission_in, c.ceded,
+        c.claims, c.sales, c.tax, c.booked, c.adjust, user || '']);
+    let no = null;
+    if (c.adjust) {
+      const a = Math.abs(c.adjust);
+      const label = `${roc(c.from).slice(0, 5)}～${roc(c.to).slice(0, 5)} 營業稅`;
+      const lines = c.adjust > 0
+        ? [{ account_code: c.tax_code, dr: a, cr: 0, memo: `${label}（銷售額 ${c.sales} × 5%${c.booked ? ` − 已計提 ${c.booked}` : ''}）` },
+          { account_code: c.tax_ap, dr: 0, cr: a, memo: `應付${label}` }]
+        : [{ account_code: c.tax_ap, dr: a, cr: 0, memo: `${label} 已計提超過應納稅額，沖回` },
+          { account_code: c.tax_code, dr: 0, cr: a, memo: `沖回${label}` }];
+      no = await insertVoucher(client, { vdate: c.to, vtype: 'VAT', vkind: '轉帳傳票', summary: `${label}（${roc(c.from)}～${roc(c.to)}）`, lines, user });
+      await client.query(`INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no) VALUES ($1, 'VAT', $2)`, [run.id, no]);
+      await client.query('UPDATE vat_run SET voucher_no = $2 WHERE id = $1', [run.id, no]);
+    }
+    return { id: Number(run.id), period, voucher_no: no, sales: c.sales, tax: c.tax, booked: c.booked, adjust: c.adjust };
+  });
+}
+
+/** 繳納營業稅：立銀存支出＋支出傳票（借 應付營業稅／貸 銀行存款），金額＝本期稅額 */
+async function vatPay(period, payDate, user) {
+  const day = payDate || taipeiToday();
+  if (day > taipeiToday()) throw new DbError(400, '繳款日不可晚於今天');
+  return tx(async (client) => {
+    await assertOpen(client, day, '繳納營業稅');
+    const run = await vatRunOf(client, period);
+    if (!run) throw new DbError(409, `${period} 期尚未開立營業稅傳票`);
+    if (run.pay_voucher_no) throw new DbError(409, `${period} 期已繳納（傳票 ${run.pay_voucher_no}）`);
+    if (!run.tax) throw new DbError(409, '本期應納稅額為 0，不需繳納');
+    if (day <= String(run.pto).slice(0, 10)) throw new DbError(400, '繳款日要在申報期結束之後');
+    const gl = await loadGl(client);
+    const { rows: [bk] } = await client.query('SELECT bank_code, account_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
+    const bankCode = bk ? bk.bank_code : 'B001';
+    const label = `${roc(run.pfrom).slice(0, 5)}～${roc(run.pto).slice(0, 5)} 營業稅`;
+    const no = await insertVoucher(client, { vdate: day, vtype: 'VATPAY', vkind: '支出傳票', summary: `繳納 ${label}`, user,
+      lines: [{ account_code: gl.map.TAX || '2131', dr: run.tax, cr: 0, memo: `繳納 ${label}` },
+        { account_code: (bk && bk.account_code) || gl.map.BANK || '1113', dr: 0, cr: run.tax, memo: `繳納 ${label}` }] });
+    const { rows: [t] } = await client.query(
+      `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, voucher_no) VALUES ($1, $2, 'C', $3, $4, $5, '3', $6) RETURNING id`,
+      [day, bankCode, run.tax, `繳納 ${label}`, `VAT${run.period.replace('-', '')}`, no]);
+    await client.query(`INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no) VALUES ($1, 'VATPAY', $2)`, [run.id, no]);
+    await client.query('UPDATE vat_run SET pay_date = $2, pay_voucher_no = $3, bank_txn_id = $4 WHERE id = $1', [run.id, day, no, t.id]);
+    return { period, voucher_no: no, amount: run.tax, pay_date: day };
+  });
+}
+
 module.exports = {
   DbError, getPool, taipeiToday, periodOf,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
@@ -1361,6 +1555,7 @@ module.exports = {
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
   reservePreview, reserveCreate,
+  vatPreview, vatCreate, vatPay, listVatRuns,
   listRefundable, createRefund, cancelRefund, listRefunds,
   getCommit, listBrokers, saveBroker, saveAgent,
   previewStatements, createStatements, confirmStatement, payStatements, unpayStatement, voidStatement, listStatements, getStatement,

@@ -244,6 +244,12 @@ const handlers = {
           return ok(await db.createRefund(f, user.c));
         }
         case 'reservecreate': return ok(await db.reserveCreate(period(body.period), user.c));
+        case 'vatcreate': return ok(await db.vatCreate(period(body.period), user.c));
+        case 'vatpay': {
+          const d = body.pay_date ? isoDate(body.pay_date) : null;
+          if (body.pay_date && !d) throw new HttpError(400, '繳款日格式錯誤（民國 7 碼）');
+          return ok(await db.vatPay(period(body.period), d, user.c));
+        }
         case 'refundcancel':
           if (!Number(body.id)) throw new HttpError(400, '缺少退費單');
           if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入取消原因');
@@ -334,6 +340,8 @@ const handlers = {
       }
       case 'brokers': return ok(await db.listBrokers());
       case 'reserve': return ok(await db.reservePreview(period(query.period)));
+      case 'vat': return ok(await db.vatPreview(period(query.period)));
+      case 'vats': return ok(await db.listVatRuns());
       case 'refundable': return ok(await db.listRefundable(txt(query.kw, 20)));
       case 'refunds': { const [f, t] = range(query, 366); return ok(await db.listRefunds(f, t, ['已退費', '已作廢'].includes(query.status) ? query.status : '')); }
       case 'stmtpreview': {

@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -57,6 +57,7 @@
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
+    if (b.dataset.tab === 'vat' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadVatList(); }
     if (b.dataset.tab === 'refund' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRefundable().catch((e) => toast(e.message, true)); loadRefunds().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'broker') loadBrokers().catch((e) => toast(e.message, true));
     if (b.dataset.tab === 'stmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadStmts().catch((e) => toast(e.message, true)); }
@@ -782,6 +783,94 @@
       ...rsData.policies.map((p) => [p.ipolicy1, p.prefix, roc(p.dbegin || ''), roc(p.dend || ''), p.premium, p.upr, p.prefix === 'CC' ? p.upr_pure : '', p.terminated ? 'Y' : ''])]);
   };
   $('rsOut').addEventListener('click', (e) => { if (e.target.classList.contains('rsV')) { e.preventDefault(); openVoucher(e.target.dataset.no); } });
+
+  // ═════════ 營業稅 ═════════
+  {
+    const m = Number(today.slice(5, 7));
+    const d = new Date(Date.UTC(Number(today.slice(0, 4)), m - 1 - (m % 2 ? 2 : 1), 1)).toISOString().slice(0, 7);   // 預設：雙月→本期（月結前開立）；單月→上一期（待申報繳納）
+    $('vtMonth').value = rocP(d);
+    $('vtPayDate').value = roc(today);
+  }
+  let vtData = null;
+  const vtPeriodIso = () => { const v = $('vtMonth').value.trim(); return /^\d{5}$/.test(v) ? `${Number(v.slice(0, 3)) + 1911}-${v.slice(3)}` : v; };
+  const vtLabel = (d) => `${rocP(d.from.slice(0, 7))}～${rocP(d.to.slice(0, 7))}`;
+  async function calcVat() {
+    vtData = await get('vat', { period: $('vtMonth').value.trim() });
+    const d = vtData;
+    const run = d.run;
+    const row = (label, amt, cls = '') => `<tr class="${cls}"><td>${label}</td><td class="n money">${num(amt)}</td></tr>`;
+    $('vtOut').innerHTML = `<div class="summary">
+      <div class="card"><small>申報期</small><b>${vtLabel(d)}</b><small>${d.closed ? '期末月已結帳' : `期末 ${rocShow(d.to)}`}</small></div>
+      <div class="card"><small>銷售額</small><b>${num(d.sales)}</b><small>${d.raw_sales < 0 ? `計算為 ${num(d.raw_sales)}，以 0 計` : ''}</small></div>
+      <div class="card"><small>應納稅額（5%）</small><b>${num(d.tax)}</b><small>已計提 ${num(d.booked)}</small></div>
+      <div class="card"><small>營業稅傳票</small><b class="mono" style="font-size:14px">${run ? (run.voucher_no ? `<a href="#" class="vtV" data-no="${esc(run.voucher_no)}">${esc(run.voucher_no)}</a>` : '不需傳票（調整 0）') : '尚未開立'}</b>
+        <small class="${d.changed ? 'bad' : ''}">${run ? (d.changed ? '帳款已異動，請作廢或沖正後重開' : `調整 ${num(run.adjust)}，與重算一致`) : `本期調整 ${num(d.adjust)}`}</small></div>
+      <div class="card"><small>繳納</small><b class="mono" style="font-size:14px">${run && run.pay_voucher_no ? `<a href="#" class="vtV" data-no="${esc(run.pay_voucher_no)}">${esc(run.pay_voucher_no)}</a>` : '尚未繳納'}</b>
+        <small>${run && run.pay_date ? rocShow(run.pay_date) : ''}</small></div></div>
+      <div id="vtReport">
+      <h3 class="sec">營業稅計算表（產物保險業，比照 403 申報書銷售額欄位）<small class="hint">${vtLabel(d)}</small></h3>
+      <div class="wrap"><table class="t"><thead><tr><th>項目</th><th class="n">金額</th></tr></thead><tbody>
+        ${d.lines.filter((l) => l.taxable).map((l) => row(`保費收入－${esc(l.prefix)} ${esc(l.label)}（${l.rows} 筆）`, l.premium)).join('')}
+        ${row('<b>（1）保費收入合計（應稅）</b>', d.premium)}
+        ${row('（2）再保費收入（尚無再保業務）', d.reins_in)}
+        ${row('（3）佣金及手續費收入', d.commission_in)}
+        ${row('（4）減：分出保費', d.ceded)}
+        ${row('（5）減：自留賠款（不含強制險賠款）', d.claims)}
+        ${row('<b>銷售額＝（1）＋（2）＋（3）−（4）−（5）</b>', d.sales, 'sum')}
+        ${row(`<b>應納稅額＝銷售額 × ${d.rate * 100}%</b>`, d.tax, 'sum')}
+        ${row('減：本期已計提（舊版出單逐張計提）', d.booked)}
+        ${row(`<b>本期營業稅傳票（借 ${esc(d.tax_code)} 營業稅／貸 ${esc(d.tax_ap)} 應付營業稅）</b>`, d.adjust, 'sum')}
+      </tbody></table></div>
+      <h3 class="sec">不列入銷售額</h3>
+      <div class="wrap"><table class="t"><thead><tr><th>項目</th><th class="n">金額</th></tr></thead><tbody>
+        ${d.lines.filter((l) => !l.taxable).map((l) => row(`保費收入－${esc(l.prefix)} ${esc(l.label)}（${l.rows} 筆，免列銷售額）`, l.premium)).join('')}
+        ${d.claim_lines.filter((x) => !x.deduct).map((x) => row(`賠款 ${esc(x.kind)} 強制險（${x.cases} 案，不從銷售額扣除）`, x.amount)).join('')}
+      </tbody></table></div>
+      ${d.claim_lines.length ? `<h3 class="sec">自留賠款明細（結案日在期間內）</h3><div class="wrap"><table class="t"><thead><tr><th>險類科目</th><th class="n">案件數</th><th class="n">賠款</th><th>扣除</th></tr></thead><tbody>
+        ${d.claim_lines.map((x) => `<tr><td class="mono">${esc(x.kind)}</td><td class="n">${x.cases}</td><td class="n money">${num(x.amount)}</td><td>${x.deduct ? '是' : '否（強制險）'}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      </div>`;
+  }
+  async function loadVatList() {
+    try {
+      const rs = await get('vats');
+      $('vtList').innerHTML = rs.length ? `<div class="wrap"><table class="t"><thead><tr><th>申報期</th><th class="n">應稅保費</th><th class="n">自留賠款</th><th class="n">銷售額</th><th class="n">稅額</th>
+        <th class="n">已計提</th><th class="n">傳票金額</th><th>營業稅傳票</th><th>繳納</th></tr></thead><tbody>
+        ${rs.map((r) => `<tr><td><a href="#" class="vtP" data-p="${esc(r.period)}">${rocP(r.period)}～${rocP(String(r.pto).slice(0, 7))}</a></td><td class="n">${num(r.premium)}</td><td class="n">${num(r.claims)}</td>
+          <td class="n">${num(r.sales)}</td><td class="n money"><b>${num(r.tax)}</b></td><td class="n">${nz(r.booked)}</td><td class="n">${num(r.adjust)}</td>
+          <td class="mono">${r.voucher_no ? `<a href="#" class="vtV" data-no="${esc(r.voucher_no)}">${esc(r.voucher_no)}</a>` : '—'}</td>
+          <td>${r.pay_voucher_no ? `${rocShow(r.pay_date)} <a href="#" class="vtV mono" data-no="${esc(r.pay_voucher_no)}">${esc(r.pay_voucher_no)}</a>` : (r.tax ? '<span class="bad">未繳</span>' : '免繳')}</td></tr>`).join('')}
+        </tbody></table></div>` : empty('尚無申報紀錄');
+    } catch (e) { $('vtList').innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+  }
+  $('btnVtCalc').onclick = (e) => busy(e.target, calcVat);
+  $('btnVtCreate').onclick = (e) => busy(e.target, async () => {
+    if (!vtData || vtData.period !== vtPeriodIso()) await calcVat();
+    const d = vtData;
+    if (!confirm(`開立 ${vtLabel(d)} 營業稅傳票（日期 ${rocShow(d.to)}）？\n銷售額 ${num(d.sales)}、稅額 ${num(d.tax)}、已計提 ${num(d.booked)}\n傳票金額 ${num(d.adjust)}`)) return;
+    const r = await post({ op: 'vatcreate', period: $('vtMonth').value.trim() });
+    toast(r.voucher_no ? `已開立營業稅傳票 ${r.voucher_no}，請到「傳票管理」過帳` : '已記錄（調整 0，不需傳票）');
+    await calcVat(); await loadVatList();
+  });
+  $('btnVtPay').onclick = (e) => busy(e.target, async () => {
+    if (!vtData || vtData.period !== vtPeriodIso()) await calcVat();
+    const d = vtData;
+    if (!d.run) return toast('請先開立營業稅傳票', true);
+    if (!confirm(`繳納 ${vtLabel(d)} 營業稅 ${num(d.run.tax)} 元（繳款日 ${$('vtPayDate').value}）？\n會立銀行存款支出並開立支出傳票（借 應付營業稅／貸 銀行存款）`)) return;
+    const r = await post({ op: 'vatpay', period: $('vtMonth').value.trim(), pay_date: $('vtPayDate').value.trim() });
+    toast(`已繳納，支出傳票 ${r.voucher_no}，請到「傳票管理」過帳`);
+    await calcVat(); await loadVatList();
+  });
+  $('btnVtPrint').onclick = () => {
+    if (!vtData) return toast('請先計算', true);
+    const w = window.open('', '_blank');
+    w.document.write(`<html><head><meta charset="utf-8"><title>營業稅計算表 ${vtLabel(vtData)}</title><link rel="stylesheet" href="/style.css"></head><body style="padding:16px">
+      <h2>藍天產物保險　營業稅計算表　${vtLabel(vtData)}</h2>${$('vtReport').innerHTML}<p class="hint">列印時間 ${new Date().toLocaleString('zh-TW')}</p></body></html>`);
+    w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
+  };
+  $('tab-vat').addEventListener('click', (e) => {
+    if (e.target.classList.contains('vtV')) { e.preventDefault(); openVoucher(e.target.dataset.no); }
+    if (e.target.classList.contains('vtP')) { e.preventDefault(); $('vtMonth').value = rocP(e.target.dataset.p); busy($('btnVtCalc'), calcVat); }
+  });
 
   // ═════════ 月結 ═════════
   $('pMonth').value = rocP(today.slice(0, 7));

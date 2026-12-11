@@ -15,13 +15,12 @@ test('出單立帳＋收費沖銷：每天各一張、借貸平衡、強制險�
   const r = V.buildVouchers(rows, rows.filter((x) => x.frcvpay === 'P'), gl);
   assert.strictEqual(r.skipped.length, 0);
   assert.deepStrictEqual(r.vouchers.map((v) => [v.vdate, v.vtype, v.totalDr]),
-    [['2026-11-16', 'ISSUE', 4053 + 203], ['2026-11-19', 'ISSUE', 28793 + 1367], ['2026-11-19', 'RECEIPT', 28793]]);
+    [['2026-11-16', 'ISSUE', 4053], ['2026-11-19', 'ISSUE', 28793], ['2026-11-19', 'RECEIPT', 28793]]);
   for (const v of r.vouchers) assert.strictEqual(v.totalDr, v.totalCr);
   const iss = r.vouchers[1].lines;
   assert.strictEqual(iss.find((l) => l.account_code === '4121').cr, 1448);
   assert.strictEqual(iss.find((l) => l.account_code === '4122').cr, 27345, '保費收入＝出單保費');
-  assert.strictEqual(iss.find((l) => l.account_code === '5191').dr, 1367, '借 營業稅');
-  assert.strictEqual(iss.find((l) => l.account_code === '2131').cr, 1367, '貸 應付營業稅');
+  assert.ok(!iss.some((l) => ['5191', '2131'].includes(l.account_code)), '出單不計提營業稅（改整期計算）');
   assert.strictEqual(iss.find((l) => l.account_code === '1151' && l.ipolicy1 === 'AC11511190001').dr, 27345, '應收＝出單保費');
   assert.strictEqual(r.vouchers[2].lines[0].account_code, '1113');
 });
@@ -51,16 +50,15 @@ test('佣金立帳：借 佣金支出（依險類）／貸 應付佣金（依受
   assert.deepStrictEqual(cp.bankTxns, [{ bank_txn_id: 99 }]);
 });
 
-test('批單：減費、退費借貸相反（含營業稅對稱沖回）', () => {
+test('批單：減費、退費借貸相反', () => {
   const rows = [
     { id: 1, ipolicy1: 'AC1', iendorse: '', ftype: 'P', mprem_nt: 1350, dplyend: '2026-12-09', nassured: '王' },
     { id: 2, ipolicy1: 'AC1', iendorse: 'AC1-01', ftype: '1', mprem_nt: -1350, dplyend: '2026-12-09', nassured: '王' },
   ];
   const r = V.buildVouchers(rows, [], gl);
   const v = r.vouchers[0];
-  assert.deepStrictEqual(v.lines.map((l) => [l.account_code, l.dr, l.cr]), [['1151', 1350, 0], ['1151', 0, 1350]], '收入、稅額淨額為 0 不出分錄');
+  assert.deepStrictEqual(v.lines.map((l) => [l.account_code, l.dr, l.cr]), [['1151', 1350, 0], ['1151', 0, 1350]], '收入淨額為 0 不出分錄');
   const r2 = V.buildVouchers([rows[1]], [], gl);
-  assert.deepStrictEqual(r2.vouchers[0].lines.map((l) => [l.account_code, l.dr, l.cr]),
-    [['1151', 0, 1350], ['4122', 1350, 0], ['5191', 0, 68], ['2131', 68, 0]]);
+  assert.deepStrictEqual(r2.vouchers[0].lines.map((l) => [l.account_code, l.dr, l.cr]), [['1151', 0, 1350], ['4122', 1350, 0]]);
   assert.strictEqual(V.taxOf(-1350, 0.05), -68);
 });

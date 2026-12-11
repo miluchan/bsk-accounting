@@ -59,13 +59,12 @@ test('佣金立帳、對帳單、付款', async () => {
   const bc = (await sql(`SELECT rtrim(ibroker) AS b, mcommit_nt FROM ao_commit WHERE rtrim(ipolicy1) = '${b1.data.policies[0].policyNo}'`))[0];
   assert.deepStrictEqual([bc.b, bc.mcommit_nt], ['B001', 2500], '保經業代出單 → 經紀人＝保經代號');
 
-  // 傳票：出單立帳（營業稅外加）＋佣金立帳
+  // 傳票：出單立帳＋佣金立帳
   const pv = (await acct('GET', { op: 'preview', ...rng })).data;
   const iss = pv.vouchers.find((v) => v.vtype === 'ISSUE');
   const line = (v, code, key = '') => v.lines.filter((l) => l.account_code === code && (!key || l.ipolicy1 === key));
   assert.strictEqual(line(iss, '4122')[0].cr, 27345 + 10000, '保費收入＝出單保費');
-  assert.strictEqual(line(iss, '5191')[0].dr, Math.round(27345 * 0.05) + 50 + 100 + 500, '借 營業稅（強制險 0）');
-  assert.strictEqual(line(iss, '2131')[0].cr, line(iss, '5191')[0].dr);
+  assert.strictEqual(line(iss, '5191').length, 0, '出單不計提營業稅（改整期計算）');
   const cmv = pv.vouchers.find((v) => v.vtype === 'COMMIT');
   assert.strictEqual(cmv.vkind, '轉帳傳票');
   assert.strictEqual(line(cmv, '2151', 'E00001')[0].cr, 250 + 4102 + 300);
@@ -134,6 +133,7 @@ test('佣金立帳、對帳單、付款', async () => {
   await acct('POST', { op: 'create', ...rng });
   await acct('POST', { op: 'post', ...rng });
   { const rs = await acct('POST', { op: 'reservecreate', period: today.slice(0, 7) }); assert.strictEqual(rs.status, 200, JSON.stringify(rs.data)); await acct('POST', { op: 'post', nos: [rs.data.voucher_no] }); }
+  { let pm = String(today.slice(0, 7)); if (/^\d{5}$/.test(pm)) pm = `${Number(pm.slice(0, 3)) + 1911}-${pm.slice(3)}`; if (Number(pm.slice(5)) % 2 === 0) { const vr = await acct('POST', { op: 'vatcreate', period: `${pm.slice(0, 5)}${String(Number(pm.slice(5)) - 1).padStart(2, '0')}` }); assert.strictEqual(vr.status, 200, JSON.stringify(vr.data)); if (vr.data.voucher_no) await acct('POST', { op: 'post', nos: [vr.data.voucher_no] }); } }
   close = await acct('POST', { op: 'close', period: today.slice(0, 7) });
   assert.strictEqual(close.status, 200, JSON.stringify(close.data));
 

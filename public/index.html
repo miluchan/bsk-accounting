@@ -24,6 +24,7 @@
   <button role="tab" data-tab="stmt">佣金對帳單</button>
   <button role="tab" data-tab="broker">保經資料</button>
   <button role="tab" data-tab="reserve">準備金</button>
+  <button role="tab" data-tab="vat">營業稅</button>
   <button role="tab" data-tab="close">月結</button>
   <button role="tab" data-tab="trial">科目餘額表</button>
   <button role="tab" data-tab="sub">子帳</button>
@@ -167,6 +168,22 @@
     </div>
     <p class="hint">月底計算（簽單保費基礎、總額、逐張按日）：未滿期保費＝淨保費 × 未到期天數 ÷ 保險期間天數；尚未生效全額；已退保／註銷為 0。全額沖回法：收回上次提存、提存本月底，傳票日期為月底。賠款準備＝已報未付（理賠系統預估確立）＋未報 IBNR（當月滿期保費 × 比率），同樣全額沖回。強制險特別準備＝本月滿期純保費 − 本月強制險已發生賠款（已決＋未決增減；簡化算法，請精算確認）。每月要開立並過帳才能月結；開立後有出單或批改，請作廢（或沖正）後重開。</p>
     <div id="rsOut"></div>
+  </section>
+
+  <!-- 營業稅 -->
+  <section id="tab-vat" class="panel hidden">
+    <div class="bar">
+      <label>申報期起月 <input id="vtMonth" class="d5" maxlength="5" inputmode="numeric" placeholder="11511"></label>
+      <button type="button" id="btnVtCalc">計算</button>
+      <button type="button" id="btnVtCreate" class="primary">開立營業稅傳票</button>
+      <label>繳款日 <input id="vtPayDate" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnVtPay">繳納</button>
+      <button type="button" id="btnVtPrint">列印</button>
+    </div>
+    <p class="hint">每二個月一期（1-2、3-4、5-6、7-8、9-10、11-12 月），起月請輸入單月。銷售額＝應稅保費收入（不含強制汽車責任保險）＋再保費收入＋佣金手續費收入 − 分出保費 − 自留賠款（不扣強制險賠款，待會計師確認），稅率 5%。出單不再逐張計提，期末日開立「借 營業稅／貸 應付營業稅」，舊版已計提的部分自動扣除。雙月月結前要開立；開立後帳款有異動，請作廢（或沖正）後重開。次期 15 日前申報繳納。</p>
+    <div id="vtOut"></div>
+    <h3 class="sec">歷次申報</h3>
+    <div id="vtList"></div>
   </section>
 
   <!-- 月結 -->

@@ -4,7 +4,7 @@
  * 事件（每天、每種事件各開一張傳票；同一筆帳款同一事件只會開一次）
  *   ISSUE   出單立帳（依出單日 dplyend）  轉帳傳票
  *           借 應收保費（逐張保單）／貸 保費收入（依保單字軌對應科目，彙總）：出單保費＝實收保費
- *           借 營業稅／貸 應付營業稅（營業稅外加、公司負擔：保費 × 稅率，逐張四捨五入後彙總）
+ *           營業稅不在出單時計提，改由「營業稅」作業依申報期整期計算（銷售額＝應稅保費 − 自留賠款）
  *   RECEIPT 收費沖銷（frcvpay = P，依繳費日 dpay）  收入傳票
  *           借 銀行存款（彙總）
  *           貸 應收保費（逐張保單）
@@ -19,7 +19,7 @@
  *   COMMIT  佣金立帳（佣金帳款檔 ao_commit，依出單日 dplyend）  轉帳傳票
  *           借 佣金支出（依明細險類 insure_kind＝科目代碼，彙總）／貸 應付佣金（依受款人：保經代號／公司業代代號）
  *   REFUND  退保費（退費單 refund_pay，依退費日）  支出傳票：借 應收保費（逐張保單）／貸 銀行存款
- *   ※ 批單（批加／批減／退保／註銷）跟出單立帳一起開；減費、退費借貸相反（借 保費收入、應付營業稅／貸 應收保費、營業稅）
+ *   ※ 批單（批加／批減／退保／註銷）跟出單立帳一起開；減費、退費借貸相反（借 保費收入／貸 應收保費）
  *   CPAY    佣金付款（佣金對帳單 comm_stmt，已付款，依付款日 pay_date）  支出傳票
  *           借 應付佣金（依受款人）／貸 銀行存款（實付）、代扣稅款（扣繳）
  *
@@ -155,9 +155,9 @@ ON CONFLICT (code) DO NOTHING;
 INSERT INTO gl_account_map (map_key, account_code, note) VALUES
   ('AR',   '1151', '應收保費'),
   ('BANK', '1113', '收費入帳銀行'),
-  ('TAX',  '2131', '應付營業稅（保費外加）'),
+  ('TAX',  '2131', '應付營業稅'),
   ('CLAIM_AP', '2141', '理賠結案應付賠款'),
-  ('TAX_EXP', '5191', '營業稅（保費外加、公司負擔）'),
+  ('TAX_EXP', '5191', '營業稅（整期計算、公司負擔）'),
   ('WHT', '2171', '代扣稅款')
 ON CONFLICT (map_key) DO NOTHING;
 
@@ -211,6 +211,9 @@ const VTYPES = {
   COMMIT: { kind: '轉帳傳票', label: '佣金立帳' },
   CPAY: { kind: '支出傳票', label: '佣金付款' },
   REFUND: { kind: '支出傳票', label: '退保費' },
+  RESERVE: { kind: '轉帳傳票', label: '準備金提存' },
+  VAT: { kind: '轉帳傳票', label: '營業稅' },
+  VATPAY: { kind: '支出傳票', label: '繳納營業稅' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 
@@ -261,7 +264,6 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
   for (const [day, rows] of byDay(issueRows, 'dplyend')) {
     const debits = [];
     const credits = new Map(); // 科目 → 金額
-    let taxTotal = 0;
     const ids = [];
     for (const r of rows) {
       const amt = amountOf(r);
@@ -272,20 +274,15 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
       // 批單（批加／批減／退保／註銷）：加費同原保單；減費、退費借貸相反（借 保費收入／貸 應收保費）
       debits.push(sideLine(gl.map.AR, amt, r.ipolicy1, `${pm.label}${end ? ` 批單 ${end}` : ''} ${r.nassured || ''}`.trim(), true));
       credits.set(pm.revenue_code, (credits.get(pm.revenue_code) || 0) + amt);
-      taxTotal += taxOf(amt, pm.tax_rate);
       ids.push(r.id);
     }
     if (!ids.length) continue;
     const creditLines = [...credits.entries()].sort(([a], [b]) => a.localeCompare(b)).filter(([, a]) => a)
       .map(([code, amt]) => sideLine(code, amt, '', amt > 0 ? '保費收入' : '保費收入（批減／退保）', false));
-    const taxLines = taxTotal ? [
-      sideLine(gl.map.TAX_EXP || '5191', taxTotal, '', '營業稅（保費外加）', true),
-      sideLine(gl.map.TAX, taxTotal, '', '應付營業稅', false),
-    ] : [];
     finish({
       vtype: 'ISSUE', vkind: VTYPES.ISSUE.kind, vdate: day,
       summary: `${roc(day)} 出單立帳 ${ids.length} 筆`,
-      lines: [...debits, ...creditLines, ...taxLines], ledgerIds: ids,
+      lines: [...debits, ...creditLines], ledgerIds: ids,
     });
   }
 
