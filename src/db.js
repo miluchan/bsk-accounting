@@ -47,6 +47,7 @@ async function tx(fn) {
 
 const taipeiToday = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
 const periodOf = (day) => String(day).slice(0, 7);
+const rocP = (p) => `${Number(p.slice(0, 4)) - 1911}${p.slice(5, 7)}`;
 const roc = (iso) => { const [y, m, d] = String(iso).slice(0, 10).split('-'); return `${Number(y) - 1911}${m}${d}`; };
 const nextMonth = (period) => { const [y, m] = period.split('-').map(Number); return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`; };
 const trimRow = (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === 'string' ? v.trimEnd() : v]));
@@ -287,11 +288,21 @@ async function releaseSources(client, no) {
   const { rows: [t] } = await client.query(
     `SELECT to_regclass('public.ao_commit') IS NOT NULL AS commit, to_regclass('public.comm_stmt') IS NOT NULL AS stmt,
             to_regclass('public.refund_pay') IS NOT NULL AS refund, to_regclass('public.reserve_run') IS NOT NULL AS reserve,
-            to_regclass('public.vat_run') IS NOT NULL AS vat`);
+            to_regclass('public.vat_run') IS NOT NULL AS vat, to_regclass('public.ri_cession') IS NOT NULL AS ri`);
   if (t.commit) await client.query(`UPDATE ao_commit SET iacc = '', dacc = NULL WHERE iacc = $1`, [no]);
   if (t.stmt) await client.query('UPDATE comm_stmt SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   if (t.refund) await client.query('UPDATE refund_pay SET voucher_no = NULL WHERE voucher_no = $1', [no]);
   if (t.reserve) await client.query(`UPDATE reserve_run SET status = '作廢' WHERE voucher_no = $1`, [no]);
+  if (t.ri) {
+    const { rows: [st] } = await client.query('SELECT count(*)::int AS n FROM ri_cession WHERE voucher_no = $1 AND stmt_id IS NOT NULL', [no]);
+    if (st.n) throw new DbError(409, `這張再保傳票有 ${st.n} 筆分保明細已出再保帳單，請先作廢再保帳單`);
+    await client.query('DELETE FROM ri_cession WHERE voucher_no = $1', [no]);
+    const { rows: sv } = await client.query(`SELECT id, bank_txn_id FROM ri_stmt WHERE settle_voucher_no = $1`, [no]);
+    for (const r of sv) {
+      await client.query(`UPDATE ri_stmt SET status = '未結', settle_date = NULL, settle_voucher_no = NULL, bank_txn_id = NULL WHERE id = $1`, [r.id]);
+      if (r.bank_txn_id) await client.query('DELETE FROM bank_txn WHERE id = $1', [r.bank_txn_id]);
+    }
+  }
   if (t.vat) {
     const { rows: paid } = await client.query(`SELECT pay_voucher_no FROM vat_run WHERE voucher_no = $1 AND status = '有效' AND pay_voucher_no IS NOT NULL`, [no]);
     if (paid.length) throw new DbError(409, `這一期營業稅已繳納（傳票 ${paid[0].pay_voucher_no.trim()}），請先作廢或沖正繳稅傳票`);
@@ -413,6 +424,11 @@ async function closePeriod(period, user) {
         throw new DbError(409, `${period} 準備金傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）準備金傳票 ${run.voucher_no} 後重開`);
       }
     }
+    // 再保：到月底為止的保費、賠款都要分保（開立再保傳票）
+    if (await riReady(client)) {
+      const { items } = await riPending(client, lastDay);
+      if (items.length) throw new DbError(409, `${period} 還有 ${new Set(items.map((x) => x.src_type + x.src_id)).size} 筆保費／賠款未分保，請到「再保」作業開立再保傳票`);
+    }
     // 營業稅：雙月（申報期末）要開立營業稅傳票，且與重算結果一致
     if (Number(period.slice(5)) % 2 === 0 && (await vatReady(client))) {
       const vp = `${period.slice(0, 5)}${String(Number(period.slice(5)) - 1).padStart(2, '0')}`;
@@ -478,13 +494,14 @@ async function subledger(kind, asof) {
   const client = await getPool().connect();
   let gl;
   try { gl = await loadGl(client); } finally { client.release(); }
-  const code = kind === 'AP' ? (gl.map.CLAIM_AP || '2141') : kind === 'CM' ? (gl.map.COMM_AP || '2151') : gl.map.AR;
+  const codes = kind === 'AP' ? [gl.map.CLAIM_AP || '2141'] : kind === 'CM' ? [gl.map.COMM_AP || '2151']
+    : kind === 'RI' ? [gl.map.RI_AP || '2161', gl.map.RI_AR || '1161'] : [gl.map.AR];
   const sign = kind === 'AR' ? 'l.dr - l.cr' : 'l.cr - l.dr';
   const rows = await q(
     `SELECT l.ipolicy1 AS ref, SUM(${sign})::bigint AS balance, max(v.vdate) AS last_date
        FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
-      WHERE l.account_code = $1 AND v.status = ANY($2) AND v.vdate <= $3
-      GROUP BY l.ipolicy1 HAVING SUM(${sign}) <> 0 ORDER BY l.ipolicy1`, [code, POSTED, asof]);
+      WHERE l.account_code = ANY($1) AND v.status = ANY($2) AND v.vdate <= $3
+      GROUP BY l.ipolicy1 HAVING SUM(${sign}) <> 0 ORDER BY l.ipolicy1`, [codes, POSTED, asof]);
   const refs = rows.map((r) => r.ref).filter(Boolean);
   let info = [];
   if (refs.length && kind === 'AP') {
@@ -502,6 +519,8 @@ async function subledger(kind, asof) {
          LEFT JOIN sys_users u ON x.agent_type = 'E' AND u.user_type = 'E' AND u.user_code = x.ref
         WHERE x.ref = ANY($1) GROUP BY x.ref`, [refs]);
     info = info.map((r) => ({ ...r, payee_name: r.payee_name || r.officer_name || '', payable: Number(r.payable || 0), unreceived: Number(r.unreceived || 0), grouped: Number(r.grouped || 0) }));
+  } else if (refs.length && kind === 'RI') {
+    info = await q(`SELECT rtrim(code) AS ref, rtrim(name) AS payee_name FROM ri_reinsurer WHERE code = ANY($1)`, [refs]);
   } else if (refs.length) {
     info = await q(`SELECT rtrim(ipolicy1) AS ref, rtrim(nassured) AS nassured, rtrim(insure_type) AS insure_type, dplyend AS base_date, mprem_nt, rtrim(frcvpay) AS frcvpay
                       FROM ao_plyedr_prem WHERE ftype = 'P' AND rtrim(ipolicy1) = ANY($1)`, [refs]);
@@ -516,11 +535,12 @@ async function subledger(kind, asof) {
   });
   const [{ gl_balance }] = await q(
     `SELECT COALESCE(SUM(${sign}), 0)::bigint AS gl_balance FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
-      WHERE l.account_code = $1 AND v.status = ANY($2) AND v.vdate <= $3`, [code, POSTED, asof]);
+      WHERE l.account_code = ANY($1) AND v.status = ANY($2) AND v.vdate <= $3`, [codes, POSTED, asof]);
   const total = items.reduce((t, r) => t + r.balance, 0);
   const aging = {};
   for (const r of items) aging[r.aging] = (aging[r.aging] || 0) + r.balance;
-  const account = gl.accounts.find((a) => a.code === code) || { code };
+  const account = kind === 'RI' ? { code: codes.join('－'), name: '再保往來淨額（應付再保往來 − 應收再保往來；正數＝應付再保人）' }
+    : gl.accounts.find((a) => a.code === codes[0]) || { code: codes[0] };
   return { kind, asof, account, items, total, gl_balance: Number(gl_balance), reconciled: total === Number(gl_balance), aging };
 }
 
@@ -1418,10 +1438,13 @@ async function vatCompute(client, period) {
        FROM ao_stl_close c JOIN ao_stl_close_dtl d ON d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl
       WHERE c.fstl = '1' AND d.mstl_nt > 0 AND c.dclose BETWEEN $1 AND $2 GROUP BY 1 ORDER BY 1`, [p.from, p.to]);
   const claimLines = cl.map((r) => ({ kind: r.kind, cases: r.n, amount: Number(r.amt), deduct: r.kind !== CC_CLAIM_CODE }));
-  const claims = claimLines.filter((x) => x.deduct).reduce((t, x) => t + x.amount, 0);
-  const reinsIn = 0;
+  const grossClaims = claimLines.filter((x) => x.deduct).reduce((t, x) => t + x.amount, 0);
+  const reinsIn = 0;        // 再保費收入（分進業務，稅率 1%）：尚無
   const commissionIn = 0;
-  const ceded = 0;
+  const ri = await riAmounts(client, p.from, p.to);
+  const ceded = ri.ceded;   // 分出保費
+  const recovery = ri.recovery;
+  const claims = grossClaims - recovery;   // 自留賠款＝賠款 − 攤回再保賠款
   const raw = premium + reinsIn + commissionIn - ceded - claims;
   const sales = Math.max(0, raw);
   const tax = Math.round(sales * VAT_RATE);
@@ -1435,7 +1458,7 @@ async function vatCompute(client, period) {
       WHERE l.account_code = $3 AND v.status <> '已作廢'
         AND COALESCE(o.vtype, v.vtype) <> 'VAT' AND COALESCE(o.vdate, v.vdate) BETWEEN $1 AND $2`, [p.from, p.to, taxExp]);
   const booked = Number(b.amt);
-  return { ...p, rate: VAT_RATE, lines, premium, exempt, reins_in: reinsIn, commission_in: commissionIn, ceded, claims, claim_lines: claimLines,
+  return { ...p, rate: VAT_RATE, lines, premium, exempt, reins_in: reinsIn, commission_in: commissionIn, ceded, claims, gross_claims: grossClaims, recovery, claim_lines: claimLines,
     raw_sales: raw, sales, tax, booked, adjust: tax - booked, tax_code: taxExp, tax_ap: gl.map.TAX || '2131' };
 }
 
@@ -1447,7 +1470,7 @@ async function vatRunOf(client, period) {
     booked: n('booked'), adjust: n('adjust'), bank_txn_id: r.bank_txn_id == null ? null : Number(r.bank_txn_id) };
 }
 
-const vatSame = (run, c) => !!run && run.tax === c.tax && run.booked === c.booked && run.sales === c.sales;
+const vatSame = (run, c) => !!run && run.tax === c.tax && run.booked === c.booked && run.sales === c.sales;   // 銷售額含分出保費、攤回賠款
 
 async function vatPreview(period) {
   const client = await getPool().connect();
@@ -1548,6 +1571,386 @@ async function vatPay(period, payDate, user) {
   });
 }
 
+// ═════════ 再保（比例性再保分出）═════════
+const r4 = (n) => Math.round(Number(n) * 10000) / 10000;
+
+async function riReady(client) {
+  const { rows: [r] } = await client.query("SELECT to_regclass('public.ri_cession') IS NOT NULL AS ok");
+  return r.ok;
+}
+async function riNeed(client) {
+  if (!(await riReady(client))) throw new DbError(409, '再保資料表尚未建立，請先執行財會 /api/init');
+}
+
+/** 合約（含成分），依險種、生效日排序 */
+async function riTreaties(client) {
+  const { rows } = await client.query(
+    `SELECT t.id, rtrim(t.prefix) AS prefix, t.eff_from, t.comm_rate, t.note,
+            (SELECT count(*)::int FROM ri_cession c WHERE c.treaty_id = t.id) AS used,
+            COALESCE(json_agg(json_build_object('reinsurer', s.reinsurer, 'share', s.share, 'name', r.name) ORDER BY s.reinsurer)
+              FILTER (WHERE s.reinsurer IS NOT NULL), '[]') AS shares
+       FROM ri_treaty t LEFT JOIN ri_treaty_share s ON s.treaty_id = t.id LEFT JOIN ri_reinsurer r ON r.code = s.reinsurer
+      GROUP BY t.id ORDER BY t.prefix, t.eff_from`);
+  return rows.map((t) => {
+    const shares = (typeof t.shares === 'string' ? JSON.parse(t.shares) : t.shares).map((x) => ({ reinsurer: x.reinsurer.trim(), name: (x.name || '').trim(), share: r4(x.share) }));
+    return { id: Number(t.id), prefix: t.prefix, eff_from: String(t.eff_from).slice(0, 10), comm_rate: r4(t.comm_rate), note: t.note.trim(), used: t.used,
+      shares, ceded: r4(shares.reduce((a, x) => a + x.share, 0)) };
+  });
+}
+const treatyFor = (treaties, prefix, day) => {
+  let hit = null;
+  for (const t of treaties) if (t.prefix === prefix && t.eff_from <= day) hit = t;   // 已依生效日排序：取最後一版
+  return hit;
+};
+
+/**
+ * 待分保的來源（尚未產生分保明細），到 upTo 日為止：
+ *   保費：帳款檔 ftype P／E／1／5（出單、批單），適用合約依「保單出單日」（批單看原保單）
+ *   賠款：理賠結案明細（強制險 CC 不分出），適用合約依保單出單日
+ */
+async function riPending(client, upTo, from = '1900-01-01') {
+  const treaties = await riTreaties(client);
+  if (!treaties.length) return { treaties, items: [] };
+  const { rows: maps } = await client.query('SELECT rtrim(prefix) AS prefix, rtrim(claim_code) AS claim_code FROM gl_premium_map');
+  const prefixOfClaim = Object.fromEntries(maps.filter((m) => m.claim_code).map((m) => [m.claim_code, m.prefix]));
+  const minEff = treaties.reduce((m, t) => (t.eff_from < m ? t.eff_from : m), '9999-12-31');
+  const { rows: prem } = await client.query(
+    `SELECT a.id, a.dplyend AS adate, rtrim(a.ipolicy1) AS ipolicy1, rtrim(a.iendorse) AS ref, a.ftype, a.mprem_nt AS base,
+            substring(rtrim(a.ipolicy1) from '^[A-Z]+') AS prefix,
+            COALESCE((SELECT min(p.dplyend) FROM ao_plyedr_prem p WHERE p.ipolicy1 = a.ipolicy1 AND p.ftype = 'P'), a.dplyend) AS issued
+       FROM ao_plyedr_prem a
+      WHERE a.ftype IN ('P', 'E', '1', '5') AND a.mprem_nt <> 0 AND a.dplyend BETWEEN $1 AND $2 AND a.dplyend >= $3
+        AND NOT EXISTS (SELECT 1 FROM ri_cession c WHERE c.src_type = 'P' AND c.src_id = a.id)
+      ORDER BY a.dplyend, a.id`, [from, upTo, minEff]);
+  const { rows: cl } = await client.query(
+    `SELECT d.id, c.dclose AS adate, rtrim(c.ipolicy1) AS ipolicy1, rtrim(c.iclaim) AS ref, rtrim(d.insure_kind) AS kind, round(d.mstl_nt) AS base,
+            (SELECT min(p.dplyend) FROM ao_plyedr_prem p WHERE p.ipolicy1 = rtrim(c.ipolicy1) AND p.ftype = 'P') AS issued
+       FROM ao_stl_close c JOIN ao_stl_close_dtl d ON d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl
+      WHERE c.fstl = '1' AND d.mstl_nt > 0 AND c.dclose BETWEEN $1 AND $2 AND c.dclose >= $3
+        AND NOT EXISTS (SELECT 1 FROM ri_cession x WHERE x.src_type = 'C' AND x.src_id = d.id)
+      ORDER BY c.dclose, d.id`, [from, upTo, minEff]);
+  const items = [];
+  const push = (type, r, prefix) => {
+    const day = String(r.issued || r.adate).slice(0, 10);
+    const t = treatyFor(treaties, prefix, day);
+    if (!t || !t.shares.length) return;
+    const base = Number(r.base);
+    for (const sh of t.shares) {
+      const premium = type === 'P' ? Math.round(base * sh.share) : 0;
+      items.push({ src_type: type, src_id: Number(r.id), adate: String(r.adate).slice(0, 10), ipolicy1: r.ipolicy1, ref: r.ref || '', prefix,
+        treaty_id: t.id, reinsurer: sh.reinsurer, share: sh.share, base, premium,
+        commission: type === 'P' ? Math.round(premium * t.comm_rate) : 0, recovery: type === 'C' ? Math.round(base * sh.share) : 0 });
+    }
+  };
+  for (const r of prem) push('P', r, r.prefix);
+  for (const r of cl) { const px = prefixOfClaim[r.kind]; if (px && px !== 'CC') push('C', r, px); }
+  return { treaties, items };
+}
+
+const riSum = (items) => {
+  const g = {};
+  for (const x of items) {
+    const k = `${x.prefix}|${x.reinsurer}`;
+    const o = g[k] || (g[k] = { prefix: x.prefix, reinsurer: x.reinsurer, premium: 0, commission: 0, recovery: 0, policies: 0, claims: 0 });
+    o.premium += x.premium; o.commission += x.commission; o.recovery += x.recovery;
+    if (x.src_type === 'P') o.policies += 1; else o.claims += 1;
+  }
+  return Object.values(g).sort((a, b) => (a.prefix + a.reinsurer).localeCompare(b.prefix + b.reinsurer));
+};
+
+/** 期間內分出保費、攤回賠款（已分保＋待分保；給營業稅用） */
+async function riAmounts(client, from, to) {
+  if (!(await riReady(client))) return { ceded: 0, recovery: 0 };
+  const { rows: [a] } = await client.query(
+    `SELECT COALESCE(SUM(premium), 0)::bigint AS p, COALESCE(SUM(recovery), 0)::bigint AS r FROM ri_cession WHERE adate BETWEEN $1 AND $2 AND prefix <> 'CC'`, [from, to]);
+  const { items } = await riPending(client, to, from);
+  return { ceded: Number(a.p) + items.reduce((t, x) => t + x.premium, 0), recovery: Number(a.r) + items.reduce((t, x) => t + x.recovery, 0) };
+}
+
+async function riPreview(period) {
+  const client = await getPool().connect();
+  try {
+    await riNeed(client);
+    const end = U.monthEnd(period);
+    const { treaties, items } = await riPending(client, end);
+    const { rows: names } = await client.query('SELECT code, name FROM ri_reinsurer');
+    const nm = Object.fromEntries(names.map((r) => [r.code.trim(), r.name.trim()]));
+    const months = [...new Set(items.map((x) => x.adate.slice(0, 7)))].sort();
+    const closed = await closedSet(client);
+    return { period, vdate: end, closed: closed.has(period), months, treaties: treaties.length,
+      groups: riSum(items).map((g) => ({ ...g, name: nm[g.reinsurer] || '' })), count: new Set(items.map((x) => `${x.src_type}${x.src_id}`)).size,
+      totals: { premium: items.reduce((t, x) => t + x.premium, 0), commission: items.reduce((t, x) => t + x.commission, 0), recovery: items.reduce((t, x) => t + x.recovery, 0) } };
+  } finally {
+    client.release();
+  }
+}
+
+/** 開立再保傳票（該月月底）：到月底為止所有待分保的來源（含之前月份補提） */
+async function riCreate(period, user) {
+  return tx(async (client) => {
+    await riNeed(client);
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('ri_cession'))");
+    const end = U.monthEnd(period);
+    await assertOpen(client, end, '開立再保傳票');
+    const { items } = await riPending(client, end);
+    if (!items.length) throw new DbError(409, `到 ${roc(end)} 為止沒有待分保的保費或賠款`);
+    const gl = await loadGl(client);
+    const { rows: maps } = await client.query('SELECT rtrim(prefix) AS prefix, label, ri_exp_code, ri_rec_code FROM gl_premium_map');
+    const mp = Object.fromEntries(maps.map((m) => [m.prefix, m]));
+    const { rows: names } = await client.query('SELECT code, name FROM ri_reinsurer');
+    const nm = Object.fromEntries(names.map((r) => [r.code.trim(), r.name.trim()]));
+    const AR = gl.map.RI_AR || '1161', AP = gl.map.RI_AP || '2161', COMM = gl.map.RI_COMM || '4301';
+    const lines = [];
+    // 正數：借方科目 debit、貸方科目 credit；負數（批減、退保）借貸對調
+    const pair = (drCode, crCode, amt, drRef, crRef, memo) => {
+      if (!amt) return;
+      const a = Math.abs(amt);
+      const [d, c, dRef, cRef] = amt > 0 ? [drCode, crCode, drRef, crRef] : [crCode, drCode, crRef, drRef];
+      lines.push({ account_code: d, dr: a, cr: 0, ipolicy1: dRef, memo }, { account_code: c, dr: 0, cr: a, ipolicy1: cRef, memo });
+    };
+    const groups = riSum(items);
+    for (const g of groups) {
+      const m = mp[g.prefix];
+      if (!m || !m.ri_exp_code || !m.ri_rec_code) throw new DbError(500, `險種 ${g.prefix} 未設定再保科目（gl_premium_map.ri_exp_code／ri_rec_code）`);
+      const who = `${g.reinsurer} ${nm[g.reinsurer] || ''}`.trim();
+      pair(m.ri_exp_code.trim(), AP, g.premium, '', g.reinsurer, `${m.label.trim()} 分出保費－${who}`);
+      pair(AR, COMM, g.commission, g.reinsurer, '', `${m.label.trim()} 再保佣金－${who}`);
+      pair(AR, m.ri_rec_code.trim(), g.recovery, g.reinsurer, '', `${m.label.trim()} 攤回賠款－${who}`);
+    }
+    // 合併同科目同子帳的分錄
+    const merged = [];
+    for (const l of lines) {
+      const hit = merged.find((x) => x.account_code === l.account_code && x.ipolicy1 === l.ipolicy1 && x.memo === l.memo);
+      if (hit) { hit.dr += l.dr; hit.cr += l.cr; } else merged.push({ ...l });
+    }
+    const months = [...new Set(items.map((x) => x.adate.slice(0, 7)))].sort();
+    const span = months.length > 1 ? `（含 ${rocP(months[0])}～${rocP(months[months.length - 2])} 補提）` : '';
+    if (!merged.length) throw new DbError(409, '分保金額為 0');
+    const no = await insertVoucher(client, { vdate: end, vtype: 'RI', vkind: '轉帳傳票', user,
+      summary: `${rocP(period)} 再保分出${span}`, lines: merged, docs: new Set(items.map((x) => `${x.src_type}${x.src_id}`)).size });
+    for (const x of items) {
+      await client.query(
+        `INSERT INTO ri_cession (src_type, src_id, adate, ipolicy1, ref, prefix, treaty_id, reinsurer, share, base, premium, commission, recovery, voucher_no)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        [x.src_type, x.src_id, x.adate, x.ipolicy1, x.ref.slice(0, 20), x.prefix, x.treaty_id, x.reinsurer, x.share, x.base, x.premium, x.commission, x.recovery, no]);
+    }
+    return { voucher_no: no, vdate: end, sources: new Set(items.map((x) => `${x.src_type}${x.src_id}`)).size,
+      premium: items.reduce((t, x) => t + x.premium, 0), commission: items.reduce((t, x) => t + x.commission, 0), recovery: items.reduce((t, x) => t + x.recovery, 0) };
+  });
+}
+
+// ── 再保人、合約維護 ──
+async function listReinsurers() {
+  const client = await getPool().connect();
+  try {
+    await riNeed(client);
+    const { rows } = await client.query('SELECT * FROM ri_reinsurer ORDER BY code');
+    return rows.map((r) => { const x = trimRow(r); delete x.updated_at; return x; });
+  } finally {
+    client.release();
+  }
+}
+async function saveReinsurer(r) {
+  return tx(async (client) => {
+    await riNeed(client);
+    let code = String(r.code || '').trim().toUpperCase();
+    if (!code) {
+      const { rows: [m] } = await client.query(`SELECT COALESCE(max(substring(code from 2)::int), 0) + 1 AS n FROM ri_reinsurer WHERE code ~ '^R[0-9]{3}$'`);
+      code = `R${String(m.n).padStart(3, '0')}`;
+    }
+    if (!/^R\d{3}$/.test(code)) throw new DbError(400, '再保人代號格式為 R＋3 碼數字');
+    const name = String(r.name || '').trim();
+    if (!name) throw new DbError(400, '請輸入再保人名稱');
+    if (r.tax_id && !/^\d{8}$/.test(String(r.tax_id).trim())) throw new DbError(400, '統一編號為 8 碼數字（國外再保人可空白）');
+    await client.query(
+      `INSERT INTO ri_reinsurer (code, name, tax_id, contact, phone, bank_account, active) VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (code) DO UPDATE SET name = $2, tax_id = $3, contact = $4, phone = $5, bank_account = $6, active = $7, updated_at = now()`,
+      [code, name.slice(0, 60), String(r.tax_id || '').trim(), String(r.contact || '').trim().slice(0, 30), String(r.phone || '').trim().slice(0, 20),
+        String(r.bank_account || '').trim().slice(0, 40), r.active !== false]);
+    return { code };
+  });
+}
+async function listTreaties() {
+  const client = await getPool().connect();
+  try { await riNeed(client); return await riTreaties(client); } finally { client.release(); }
+}
+/** 新增／修改合約；已有分保明細的合約不能改（請新增一版，生效日之後的保單套新版） */
+async function saveTreaty(t, user) {
+  return tx(async (client) => {
+    await riNeed(client);
+    const prefix = String(t.prefix || '').trim().toUpperCase();
+    const { rows: [m] } = await client.query('SELECT prefix FROM gl_premium_map WHERE prefix = $1', [prefix]);
+    if (!m) throw new DbError(400, '險種字軌不存在');
+    if (prefix === 'CC') throw new DbError(400, '強制汽車責任保險不分出');
+    const eff = String(t.eff_from || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(eff)) throw new DbError(400, '請輸入生效日');
+    const rate = Number(t.comm_rate);
+    if (!(rate >= 0 && rate < 1)) throw new DbError(400, '再保佣金率要在 0～100% 之間');
+    const shares = (t.shares || []).map((x) => ({ reinsurer: String(x.reinsurer || '').trim(), share: r4(x.share) })).filter((x) => x.reinsurer && x.share);
+    if (!shares.length) throw new DbError(400, '請輸入至少一家再保人的成分');
+    if (new Set(shares.map((x) => x.reinsurer)).size !== shares.length) throw new DbError(400, '再保人重複');
+    if (shares.some((x) => !(x.share > 0))) throw new DbError(400, '成分要大於 0');
+    if (shares.reduce((a, x) => a + x.share, 0) > 1) throw new DbError(400, '分出成分合計不可超過 100%');
+    let id = t.id ? Number(t.id) : null;
+    if (id) {
+      const { rows: [u] } = await client.query('SELECT count(*)::int AS n FROM ri_cession WHERE treaty_id = $1', [id]);
+      if (u.n) throw new DbError(409, `這一版合約已有 ${u.n} 筆分保明細，不能修改；請新增一版（設定新的生效日）`);
+      const { rows } = await client.query('UPDATE ri_treaty SET prefix = $2, eff_from = $3, comm_rate = $4, note = $5, created_by = $6, updated_at = now() WHERE id = $1 RETURNING id',
+        [id, prefix, eff, rate, String(t.note || '').slice(0, 100), user || '']);
+      if (!rows.length) throw new DbError(404, '找不到合約');
+      await client.query('DELETE FROM ri_treaty_share WHERE treaty_id = $1', [id]);
+    } else {
+      const { rows: [x] } = await client.query('SELECT id FROM ri_treaty WHERE prefix = $1 AND eff_from = $2', [prefix, eff]);
+      if (x) throw new DbError(409, '同險種同生效日已有合約');
+      const { rows: [n] } = await client.query('INSERT INTO ri_treaty (prefix, eff_from, comm_rate, note, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+        [prefix, eff, rate, String(t.note || '').slice(0, 100), user || '']);
+      id = Number(n.id);
+    }
+    for (const x of shares) {
+      const { rows: [r] } = await client.query('SELECT active FROM ri_reinsurer WHERE code = $1', [x.reinsurer]);
+      if (!r) throw new DbError(400, `再保人 ${x.reinsurer} 不存在`);
+      await client.query('INSERT INTO ri_treaty_share (treaty_id, reinsurer, share) VALUES ($1, $2, $3)', [id, x.reinsurer, x.share]);
+    }
+    return { id };
+  });
+}
+async function deleteTreaty(id) {
+  return tx(async (client) => {
+    await riNeed(client);
+    const { rows: [u] } = await client.query('SELECT count(*)::int AS n FROM ri_cession WHERE treaty_id = $1', [id]);
+    if (u.n) throw new DbError(409, '這一版合約已有分保明細，不能刪除');
+    await client.query('DELETE FROM ri_treaty WHERE id = $1', [id]);
+    return { id };
+  });
+}
+
+// ── 再保帳單（季帳）──
+function quarterRange(q) {
+  if (!/^\d{4}Q[1-4]$/.test(q)) throw new DbError(400, '季別格式為 YYYYQn，例 2026Q1');
+  const y = q.slice(0, 4), n = Number(q[5]);
+  const m1 = String(n * 3 - 2).padStart(2, '0'), m3 = String(n * 3).padStart(2, '0');
+  return { from: `${y}-${m1}-01`, to: U.monthEnd(`${y}-${m3}`) };
+}
+async function riStmtPreview(quarter) {
+  const client = await getPool().connect();
+  try {
+    await riNeed(client);
+    const r = quarterRange(quarter);
+    const { rows } = await client.query(
+      `SELECT c.reinsurer, max(i.name) AS name, SUM(c.premium)::bigint AS premium, SUM(c.commission)::bigint AS commission, SUM(c.recovery)::bigint AS recovery, count(*)::int AS n
+         FROM ri_cession c JOIN ri_reinsurer i ON i.code = c.reinsurer
+        WHERE c.stmt_id IS NULL AND c.adate BETWEEN $1 AND $2 GROUP BY c.reinsurer ORDER BY c.reinsurer`, [r.from, r.to]);
+    const { items } = await riPending(client, r.to, r.from);
+    return { quarter, ...r, ended: r.to < taipeiToday(), pending: items.length,
+      rows: rows.map((x) => { const o = { reinsurer: x.reinsurer.trim(), name: x.name.trim(), n: x.n, premium: Number(x.premium), commission: Number(x.commission), recovery: Number(x.recovery) };
+        return { ...o, balance: o.premium - o.commission - o.recovery }; }) };
+  } finally {
+    client.release();
+  }
+}
+async function riStmtCreate(quarter, user) {
+  return tx(async (client) => {
+    await riNeed(client);
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('ri_cession'))");
+    const r = quarterRange(quarter);
+    if (r.to >= taipeiToday()) throw new DbError(409, `${quarter} 還沒結束，季末後才能產生再保帳單`);
+    const { items } = await riPending(client, r.to, r.from);
+    if (items.length) throw new DbError(409, `${quarter} 還有 ${items.length} 筆待分保，請先開立再保傳票`);
+    const { rows: grp } = await client.query(
+      `SELECT reinsurer, SUM(premium)::bigint AS p, SUM(commission)::bigint AS c, SUM(recovery)::bigint AS r
+         FROM ri_cession WHERE stmt_id IS NULL AND adate BETWEEN $1 AND $2 GROUP BY reinsurer ORDER BY reinsurer`, [r.from, r.to]);
+    if (!grp.length) throw new DbError(409, `${quarter} 沒有未出帳單的分保明細`);
+    const out = [];
+    for (const g of grp) {
+      const code = g.reinsurer.trim();
+      const base = `RS${quarter}${code}`;
+      const { rows: [k] } = await client.query('SELECT count(*)::int AS n FROM ri_stmt WHERE stmt_no LIKE $1', [`${base}%`]);
+      const no = k.n ? `${base}-${k.n + 1}` : base;
+      const p = Number(g.p), c = Number(g.c), rc = Number(g.r);
+      const { rows: [s] } = await client.query(
+        `INSERT INTO ri_stmt (stmt_no, reinsurer, quarter, premium, commission, recovery, balance, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+        [no, code, quarter, p, c, rc, p - c - rc, user || '']);
+      await client.query('UPDATE ri_cession SET stmt_id = $1 WHERE stmt_id IS NULL AND reinsurer = $2 AND adate BETWEEN $3 AND $4', [s.id, code, r.from, r.to]);
+      out.push({ id: Number(s.id), stmt_no: no, reinsurer: code, balance: p - c - rc });
+    }
+    return { quarter, stmts: out };
+  });
+}
+const riStmtRow = (r) => ({ ...trimRow(r), id: Number(r.id), premium: Number(r.premium), commission: Number(r.commission), recovery: Number(r.recovery),
+  balance: Number(r.balance), bank_txn_id: r.bank_txn_id == null ? null : Number(r.bank_txn_id) });
+async function listRiStmts() {
+  const client = await getPool().connect();
+  try {
+    if (!(await riReady(client))) return [];
+    const { rows } = await client.query(`SELECT s.*, i.name FROM ri_stmt s JOIN ri_reinsurer i ON i.code = s.reinsurer ORDER BY s.quarter DESC, s.stmt_no LIMIT 200`);
+    return rows.map(riStmtRow);
+  } finally {
+    client.release();
+  }
+}
+async function getRiStmt(id) {
+  const client = await getPool().connect();
+  try {
+    await riNeed(client);
+    const { rows: [s] } = await client.query('SELECT s.*, i.name, i.tax_id, i.bank_account FROM ri_stmt s JOIN ri_reinsurer i ON i.code = s.reinsurer WHERE s.id = $1', [id]);
+    if (!s) throw new DbError(404, '找不到再保帳單');
+    const { rows } = await client.query(
+      `SELECT c.src_type, c.adate, c.ipolicy1, c.ref, c.prefix, c.share, c.base, c.premium, c.commission, c.recovery, c.voucher_no
+         FROM ri_cession c WHERE c.stmt_id = $1 ORDER BY c.prefix, c.src_type DESC, c.adate, c.id`, [id]);
+    const st = riStmtRow(s);
+    st.bank_account = st.bank_account ? `****${st.bank_account.slice(-4)}` : '';
+    return { ...st, lines: rows.map((r) => ({ ...trimRow(r), share: r4(r.share), base: Number(r.base), premium: Number(r.premium), commission: Number(r.commission), recovery: Number(r.recovery) })) };
+  } finally {
+    client.release();
+  }
+}
+async function riStmtVoid(id) {
+  return tx(async (client) => {
+    const { rows: [s] } = await client.query('SELECT * FROM ri_stmt WHERE id = $1 FOR UPDATE', [id]);
+    if (!s) throw new DbError(404, '找不到再保帳單');
+    if (s.status.trim() !== '未結') throw new DbError(409, s.status.trim() === '已結清' ? '已結清的帳單請先作廢或沖正結算傳票' : '帳單已作廢');
+    await client.query('UPDATE ri_cession SET stmt_id = NULL WHERE stmt_id = $1', [id]);
+    await client.query(`UPDATE ri_stmt SET status = '作廢' WHERE id = $1`, [id]);
+    return { id };
+  });
+}
+/** 結算：淨額正 → 付給再保人（支出傳票）；負 → 向再保人收款（收入傳票）；0 → 互抵（轉帳傳票） */
+async function riStmtSettle(id, date, user) {
+  const day = date || taipeiToday();
+  if (day > taipeiToday()) throw new DbError(400, '結算日不可晚於今天');
+  return tx(async (client) => {
+    await assertOpen(client, day, '再保帳單結算');
+    const { rows: [s0] } = await client.query('SELECT s.*, i.name FROM ri_stmt s JOIN ri_reinsurer i ON i.code = s.reinsurer WHERE s.id = $1 FOR UPDATE OF s', [id]);
+    if (!s0) throw new DbError(404, '找不到再保帳單');
+    const s = riStmtRow(s0);
+    if (s.status !== '未結') throw new DbError(409, `帳單${s.status}`);
+    const gl = await loadGl(client);
+    const AR = gl.map.RI_AR || '1161', AP = gl.map.RI_AP || '2161';
+    const { rows: [bk] } = await client.query('SELECT bank_code, account_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
+    const bankAcc = (bk && bk.account_code) || gl.map.BANK || '1113';
+    const label = `${s.stmt_no} ${s.reinsurer} ${s.name}`;
+    const lines = [];
+    // 帳單科目：分出保費 → 應付；佣金＋攤回 → 應收（淨額可能為負，借貸對調）
+    const side = (code, amt, debit, ref, memo) => { if (amt) lines.push({ account_code: code, dr: (amt > 0) === debit ? Math.abs(amt) : 0, cr: (amt > 0) === debit ? 0 : Math.abs(amt), ipolicy1: ref, memo }); };
+    side(AP, s.premium, true, s.reinsurer, `${label} 分出保費`);
+    side(AR, s.commission + s.recovery, false, s.reinsurer, `${label} 再保佣金＋攤回賠款`);
+    if (s.balance) side(bankAcc, s.balance, false, '', s.balance > 0 ? `付 ${label}` : `收 ${label}`);
+    if (!lines.length) throw new DbError(409, '帳單金額為 0');
+    const vkind = s.balance > 0 ? '支出傳票' : s.balance < 0 ? '收入傳票' : '轉帳傳票';
+    const no = await insertVoucher(client, { vdate: day, vtype: 'RISET', vkind, summary: `再保帳單結算 ${label}`, lines, user });
+    let txnId = null;
+    if (s.balance) {
+      const { rows: [t] } = await client.query(
+        `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, voucher_no) VALUES ($1, $2, $3, $4, $5, $6, '3', $7) RETURNING id`,
+        [day, bk ? bk.bank_code : 'B001', s.balance > 0 ? 'C' : 'D', Math.abs(s.balance), `再保帳單 ${label}`.slice(0, 100), s.stmt_no, no]);
+      txnId = t.id;
+    }
+    await client.query(`INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no) VALUES ($1, 'RISET', $2)`, [id, no]);
+    await client.query(`UPDATE ri_stmt SET status = '已結清', settle_date = $2, settle_voucher_no = $3, bank_txn_id = $4 WHERE id = $1`, [id, day, no, txnId]);
+    return { id, voucher_no: no, vkind, balance: s.balance };
+  });
+}
+
 module.exports = {
   DbError, getPool, taipeiToday, periodOf,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
@@ -1556,6 +1959,8 @@ module.exports = {
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
   reservePreview, reserveCreate,
   vatPreview, vatCreate, vatPay, listVatRuns,
+  riPreview, riCreate, listReinsurers, saveReinsurer, listTreaties, saveTreaty, deleteTreaty,
+  riStmtPreview, riStmtCreate, listRiStmts, getRiStmt, riStmtVoid, riStmtSettle,
   listRefundable, createRefund, cancelRefund, listRefunds,
   getCommit, listBrokers, saveBroker, saveAgent,
   previewStatements, createStatements, confirmStatement, payStatements, unpayStatement, voidStatement, listStatements, getStatement,

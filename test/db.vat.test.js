@@ -1,6 +1,6 @@
 /**
  * 整合測試：營業稅（整期計算、每二個月一期）
- * 銷售額＝應稅保費（不含強制險）− 自留賠款（不扣強制險賠款）；稅額 5%；扣除舊版出單已計提；繳納、作廢放回；雙月月結檢查
+ * 銷售額＝應稅保費（不含強制險）− 分出保費 − 自留賠款（賠款 − 攤回；不扣強制險賠款）；稅額 5%；扣除舊版出單已計提；繳納、作廢放回；雙月月結檢查
  */
 const test = require('node:test');
 const assert = require('node:assert');
@@ -59,32 +59,33 @@ test('營業稅', async () => {
 
   assert.strictEqual((await acct('GET', { op: 'vat', period: addM(vp, 1) })).status, 400, '起月要單月');
 
-  // 上一期：保費 3000 → 稅 150；繳納、作廢放回
+  // 上一期：保費 3000 − 分出 600（20%）→ 稅 120；繳納、作廢放回
   let pv = (await acct('GET', { op: 'vat', period: pp })).data;
-  assert.deepStrictEqual([pv.premium, pv.claims, pv.sales, pv.tax, pv.booked, pv.adjust], [3000, 0, 3000, 150, 0, 150]);
+  assert.deepStrictEqual([pv.premium, pv.ceded, pv.claims, pv.sales, pv.tax, pv.booked, pv.adjust], [3000, 600, 0, 2400, 120, 0, 120]);
   const v1 = await acct('POST', { op: 'vatcreate', period: pp });
   assert.strictEqual(v1.status, 200, JSON.stringify(v1.data));
   const vv1 = (await acct('GET', { op: 'voucher', no: v1.data.voucher_no })).data;
   assert.deepStrictEqual([vv1.vdate, vv1.vtype, vv1.vkind], [ppEnd, 'VAT', '轉帳傳票']);
-  assert.deepStrictEqual(vv1.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['5191', 150, 0], ['2131', 0, 150]]);
+  assert.deepStrictEqual(vv1.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['5191', 120, 0], ['2131', 0, 120]]);
   await acct('POST', { op: 'post', nos: [v1.data.voucher_no] });
   assert.match((await acct('POST', { op: 'vatpay', period: pp, pay_date: roc(plus(ppEnd, -1)) })).data.error, /申報期結束之後/);
   let pay = await acct('POST', { op: 'vatpay', period: pp });
   assert.strictEqual(pay.status, 200, JSON.stringify(pay.data));
   assert.strictEqual((await acct('POST', { op: 'vatpay', period: pp })).status, 409, '不能重複繳');
   const pvv = (await acct('GET', { op: 'voucher', no: pay.data.voucher_no })).data;
-  assert.deepStrictEqual(pvv.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['2131', 150, 0], ['1113', 0, 150]]);
-  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE voucher_no = '${pay.data.voucher_no}' AND dc = 'C' AND amount = 150`))[0].n, 1);
+  assert.deepStrictEqual(pvv.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['2131', 120, 0], ['1113', 0, 120]]);
+  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE voucher_no = '${pay.data.voucher_no}' AND dc = 'C' AND amount = 120`))[0].n, 1);
   assert.match((await acct('POST', { op: 'reverse', no: v1.data.voucher_no, reason: 'x' })).data.error, /已繳納/);
   assert.strictEqual((await acct('POST', { op: 'void', no: pay.data.voucher_no, reason: '重繳' })).status, 200);
-  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE amount = 150`))[0].n, 0, '作廢繳稅傳票 → 銀存支出刪除');
+  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE amount = 120`))[0].n, 0, '作廢繳稅傳票 → 銀存支出刪除');
   pay = await acct('POST', { op: 'vatpay', period: pp });
   assert.strictEqual(pay.status, 200, JSON.stringify(pay.data));
   await acct('POST', { op: 'post', nos: [pay.data.voucher_no] });
 
-  // 本期：應稅保費 AC 36500 + TA 2000（強制險 1448 不列）；自留賠款只扣任意險 9000
+  // 本期：應稅保費 AC 36500 + TA 2000（強制險 1448 不列）；分出 AC 25%＋TA 20%＝9525；自留賠款＝任意險 9000 − 攤回 25% 2250
   pv = (await acct('GET', { op: 'vat', period: vp })).data;
-  assert.deepStrictEqual([pv.premium, pv.exempt, pv.claims, pv.sales, pv.tax, pv.booked, pv.adjust], [38500, 1448, 9000, 29500, 1475, 500, 975]);
+  assert.deepStrictEqual([pv.premium, pv.exempt, pv.ceded, pv.gross_claims, pv.recovery, pv.claims, pv.sales, pv.tax, pv.booked, pv.adjust],
+    [38500, 1448, 9525, 9000, 2250, 6750, 22225, 1111, 500, 611]);
   assert.deepStrictEqual(pv.claim_lines.map((x) => [x.kind, x.amount, x.deduct]), [['5111', 3000, false], ['5112', 9000, true]]);
   assert.strictEqual((await acct('POST', { op: 'vatcreate', period: pp })).status, 409, '每期一張');
 
@@ -93,18 +94,23 @@ test('營業稅', async () => {
   const reserve = async (p) => { const r = await acct('POST', { op: 'reservecreate', period: p }); assert.strictEqual(r.status, 200, JSON.stringify(r.data)); await acct('POST', { op: 'post', nos: [r.data.voucher_no] }); return r.data.voucher_no; };
   for (let p = pp; p < cur; p = addM(p, 1)) {
     if (!(await sql(`SELECT 1 FROM gl_voucher WHERE to_char(vdate, 'YYYY-MM') = '${p}' AND status <> '已作廢'`)).length) continue;
+    const rr = await acct('POST', { op: 'ricreate', period: p });
+    if (rr.status === 200) await acct('POST', { op: 'post', nos: [rr.data.voucher_no] });
     await reserve(p);
     const r = await closeTo(p);
     assert.strictEqual(r.status, 200, `${p} ${JSON.stringify(r.data)}`);
   }
   if (cur === vp) return;   // 本月是單月：期末還沒到
   let rsNo = await reserve(cur);
+  assert.match((await closeTo(cur)).data.error, /未分保/);
+  const ri1 = await acct('POST', { op: 'ricreate', period: cur });
+  await acct('POST', { op: 'post', nos: [ri1.data.voucher_no] });
   assert.match((await closeTo(cur)).data.error, /請先到「營業稅」/);
 
   const v2 = await acct('POST', { op: 'vatcreate', period: vp });
   assert.strictEqual(v2.status, 200, JSON.stringify(v2.data));
   const vv2 = (await acct('GET', { op: 'voucher', no: v2.data.voucher_no })).data;
-  assert.deepStrictEqual(vv2.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['5191', 975, 0], ['2131', 0, 975]]);
+  assert.deepStrictEqual(vv2.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['5191', 611, 0], ['2131', 0, 611]]);
   assert.strictEqual(vv2.vdate, U.monthEnd(cur));
 
   // 開立後又出單 → 異動，作廢重開
@@ -113,20 +119,22 @@ test('營業稅', async () => {
   assert.ok(pv.changed);
   assert.strictEqual((await acct('POST', { op: 'void', no: v2.data.voucher_no, reason: '帳款異動' })).status, 200);
   const v3 = await acct('POST', { op: 'vatcreate', period: vp });
-  assert.deepStrictEqual([v3.data.tax, v3.data.adjust], [1525, 1025]);
+  assert.deepStrictEqual([v3.data.tax, v3.data.adjust], [1149, 649]);
   await acct('POST', { op: 'create', ...rng });
   await acct('POST', { op: 'post', ...rng });
   assert.strictEqual((await acct('POST', { op: 'void', no: rsNo, reason: '重算' })).status, 409, '準備金已過帳 → 沖正');
   const rv = await acct('POST', { op: 'reverse', no: rsNo, reason: '重算' });
   await acct('POST', { op: 'post', nos: [rv.data.reversal_no, v3.data.voucher_no] });
+  const ri2 = await acct('POST', { op: 'ricreate', period: cur });
+  await acct('POST', { op: 'post', nos: [ri2.data.voucher_no] });
   rsNo = await reserve(cur);
   const r = await closeTo(cur);
   assert.strictEqual(r.status, 200, JSON.stringify(r.data));
 
-  // 科目：應付營業稅＝本期稅額（舊計提 500 ＋ 調整 1025）；上一期已繳清
+  // 科目：應付營業稅＝本期稅額（舊計提 500 ＋ 調整 649）；上一期已繳清
   const tb = (await acct('GET', { op: 'trial', period: cur })).data;
   const bal = Object.fromEntries(tb.accounts.map((a) => [a.code, a.closing]));
-  assert.strictEqual(bal['2131'], -1525);
+  assert.strictEqual(bal['2131'], -1149);
   const runs = (await acct('GET', { op: 'vats' })).data;
-  assert.deepStrictEqual(runs.map((x) => [x.period, x.tax, !!x.pay_voucher_no]), [[vp, 1525, false], [pp, 150, true]]);
+  assert.deepStrictEqual(runs.map((x) => [x.period, x.tax, !!x.pay_voucher_no]), [[vp, 1149, false], [pp, 120, true]]);
 });

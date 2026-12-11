@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -57,6 +57,8 @@
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
+    if (b.dataset.tab === 'ri' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiMaster(); }
+    if (b.dataset.tab === 'ristmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiStmts(); }
     if (b.dataset.tab === 'vat' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadVatList(); }
     if (b.dataset.tab === 'refund' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRefundable().catch((e) => toast(e.message, true)); loadRefunds().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'broker') loadBrokers().catch((e) => toast(e.message, true));
@@ -784,6 +786,169 @@
   };
   $('rsOut').addEventListener('click', (e) => { if (e.target.classList.contains('rsV')) { e.preventDefault(); openVoucher(e.target.dataset.no); } });
 
+  // ═════════ 再保 ═════════
+  $('riMonth').value = rocP(today.slice(0, 7));
+  let riRef = { reinsurers: [], treaties: [] };
+  const pct = (x) => `${Math.round(Number(x) * 10000) / 100}%`;
+  async function calcRi() {
+    const d = await get('ri', { period: $('riMonth').value.trim() });
+    if (!d.treaties) { $('riOut').innerHTML = empty('尚未設定再保合約'); return; }
+    $('riOut').innerHTML = `<div class="summary">
+      <div class="card"><small>傳票日期</small><b>${rocShow(d.vdate)}</b><small>${d.closed ? '<span class="bad">該月已結帳</span>' : d.months.length > 1 ? `含 ${d.months.slice(0, -1).map(rocP).join('、')} 補提` : ''}</small></div>
+      <div class="card"><small>待分保</small><b>${num(d.count)}</b><small>筆保費／賠款</small></div>
+      <div class="card"><small>分出保費</small><b>${num(d.totals.premium)}</b></div>
+      <div class="card"><small>再保佣金</small><b>${num(d.totals.commission)}</b></div>
+      <div class="card"><small>攤回賠款</small><b>${num(d.totals.recovery)}</b></div></div>
+      ${d.groups.length ? `<div class="wrap"><table class="t"><thead><tr><th>險種</th><th>再保人</th><th class="n">保單／批單</th><th class="n">賠案</th><th class="n">分出保費</th><th class="n">再保佣金</th><th class="n">攤回賠款</th><th class="n">淨額（應付）</th></tr></thead><tbody>
+        ${d.groups.map((g) => `<tr><td>${esc(g.prefix)}</td><td>${esc(g.reinsurer)} ${esc(g.name)}</td><td class="n">${g.policies}</td><td class="n">${g.claims}</td><td class="n money">${num(g.premium)}</td>
+          <td class="n">${num(g.commission)}</td><td class="n">${num(g.recovery)}</td><td class="n"><b>${num(g.premium - g.commission - g.recovery)}</b></td></tr>`).join('')}
+      </tbody></table></div>` : empty('沒有待分保的保費或賠款')}`;
+  }
+  async function loadRiMaster() {
+    try {
+      const [re, tr] = await Promise.all([get('reinsurers'), get('treaties')]);
+      riRef = { reinsurers: re, treaties: tr };
+      $('reList').innerHTML = re.length ? `<div class="wrap"><table class="t"><thead><tr><th>代號</th><th>名稱</th><th>統一編號</th><th>聯絡人</th><th>電話</th><th>匯款帳戶</th><th>狀態</th><th></th></tr></thead><tbody>
+        ${re.map((r) => `<tr><td class="mono">${esc(r.code)}</td><td>${esc(r.name)}</td><td class="mono">${esc(r.tax_id)}</td><td>${esc(r.contact)}</td><td>${esc(r.phone)}</td>
+          <td class="mono">${r.bank_account ? `****${esc(r.bank_account.slice(-4))}` : ''}</td><td>${r.active ? '使用中' : '停用'}</td><td><button type="button" class="small reEdit" data-c="${esc(r.code)}">修改</button></td></tr>`).join('')}
+        </tbody></table></div>` : empty('尚無再保人');
+      $('trList').innerHTML = tr.length ? `<div class="wrap"><table class="t"><thead><tr><th>險種</th><th>生效日</th><th>分出合計</th><th>再保人成分</th><th>再保佣金率</th><th>說明</th><th class="n">已分保筆數</th><th></th></tr></thead><tbody>
+        ${tr.map((t) => `<tr><td>${esc(t.prefix)}</td><td>${rocShow(t.eff_from)}</td><td><b>${pct(t.ceded)}</b></td><td>${t.shares.map((x) => `${esc(x.reinsurer)} ${esc(x.name)} ${pct(x.share)}`).join('<br>')}</td>
+          <td>${pct(t.comm_rate)}</td><td>${esc(t.note)}</td><td class="n">${num(t.used)}</td>
+          <td>${t.used ? '' : `<button type="button" class="small trEdit" data-id="${t.id}">修改</button> <button type="button" class="small trDel" data-id="${t.id}">刪除</button>`}</td></tr>`).join('')}
+        </tbody></table></div><p class="hint">已分保的合約不能修改；條件改變時請「新增合約版本」並設定新的生效日，生效日之後出單的保單套新版。</p>` : empty('尚無合約');
+    } catch (e) { $('trList').innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+  }
+  function reinsurerForm(r) {
+    const isNew = !r;
+    r = r || { code: '', name: '', tax_id: '', contact: '', phone: '', bank_account: '', active: true };
+    modal(isNew ? '新增再保人' : `修改再保人 ${r.code}`, `<div class="form">
+      <label class="r">代號</label><span class="mono">${isNew ? '（自動編號 R###）' : esc(r.code)}</span>
+      <label class="r" for="reName">名稱</label><input id="reName" maxlength="60" value="${esc(r.name)}">
+      <label class="r" for="reTax">統一編號</label><input id="reTax" maxlength="8" inputmode="numeric" value="${esc(r.tax_id)}" placeholder="國外再保人可空白">
+      <label class="r" for="reContact">聯絡人</label><input id="reContact" maxlength="30" value="${esc(r.contact)}">
+      <label class="r" for="rePhone">電話</label><input id="rePhone" maxlength="20" value="${esc(r.phone)}">
+      <label class="r" for="reBank">匯款帳戶</label><input id="reBank" maxlength="40" value="" placeholder="${r.bank_account ? `目前 ****${esc(r.bank_account.slice(-4))}，空白不變` : '銀行代號－帳號'}">
+      <label class="r">狀態</label><label><input type="checkbox" id="reActive"${r.active ? ' checked' : ''}> 使用中</label>
+    </div><div class="form-actions"><button type="button" id="reCancel">取消</button><button type="button" id="reSave" class="primary">儲存</button></div>`);
+    $('reCancel').onclick = () => $('modal').classList.add('hidden');
+    $('reSave').onclick = (e) => busy(e.target, async () => {
+      await post({ op: 'risave', code: r.code, name: $('reName').value, tax_id: $('reTax').value, contact: $('reContact').value, phone: $('rePhone').value,
+        bank_account: $('reBank').value.trim() || r.bank_account, active: $('reActive').checked });
+      $('modal').classList.add('hidden'); toast('再保人已儲存'); await loadRiMaster();
+    });
+  }
+  function treatyForm(t) {
+    const isNew = !t;
+    t = t || { prefix: 'PF', eff_from: today, comm_rate: 0.15, note: '', shares: [] };
+    const reOpts = (sel) => `<option value="">（不選）</option>${riRef.reinsurers.filter((r) => r.active || r.code === sel).map((r) => `<option value="${esc(r.code)}"${r.code === sel ? ' selected' : ''}>${esc(r.code)} ${esc(r.name)}</option>`).join('')}`;
+    const shares = [...t.shares, {}, {}, {}].slice(0, Math.max(3, t.shares.length));
+    modal(isNew ? '新增再保合約版本' : `修改再保合約 ${t.prefix} ${rocShow(t.eff_from)}`, `<div class="form">
+      <label class="r" for="trPrefix">險種</label><select id="trPrefix">${['PF', 'AC', 'TA'].map((p) => `<option${p === t.prefix ? ' selected' : ''}>${p}</option>`).join('')}</select>
+      <label class="r" for="trEff">生效日</label><input id="trEff" class="d7" maxlength="7" inputmode="numeric" value="${roc(t.eff_from)}">
+      <label class="r" for="trComm">再保佣金率 %</label><input id="trComm" type="number" step="0.01" min="0" max="99" value="${Math.round(t.comm_rate * 10000) / 100}">
+      ${shares.map((x, i) => `<label class="r">再保人 ${i + 1}</label><span><select class="trRe">${reOpts(x.reinsurer)}</select> 成分 <input class="trSh" type="number" step="0.01" min="0" max="100" style="width:80px" value="${x.share ? Math.round(x.share * 10000) / 100 : ''}"> %</span>`).join('')}
+      <label class="r" for="trNote">說明</label><input id="trNote" maxlength="100" value="${esc(t.note)}">
+    </div><p class="hint">成分為占 100% 保費的比例，例如住火分出 20%＝甲 10%＋乙 10%。</p>
+    <div class="form-actions"><button type="button" id="trCancel">取消</button><button type="button" id="trSave" class="primary">儲存</button></div>`);
+    $('trCancel').onclick = () => $('modal').classList.add('hidden');
+    $('trSave').onclick = (e) => busy(e.target, async () => {
+      const re = [...document.querySelectorAll('.trRe')].map((x) => x.value);
+      const sh = [...document.querySelectorAll('.trSh')].map((x) => Number(x.value) / 100);
+      await post({ op: 'treatysave', id: t.id, prefix: $('trPrefix').value, eff_from: $('trEff').value.trim(), comm_rate: Number($('trComm').value) / 100, note: $('trNote').value,
+        shares: re.map((r, i) => ({ reinsurer: r, share: sh[i] })).filter((x) => x.reinsurer && x.share) });
+      $('modal').classList.add('hidden'); toast('再保合約已儲存'); await loadRiMaster();
+    });
+  }
+  $('btnRiCalc').onclick = (e) => busy(e.target, calcRi);
+  $('btnRiCreate').onclick = (e) => busy(e.target, async () => {
+    if (!confirm(`開立 ${$('riMonth').value} 再保傳票（日期為月底，含之前未分保的補提）？`)) return;
+    const r = await post({ op: 'ricreate', period: $('riMonth').value.trim() });
+    toast(`已開立再保傳票 ${r.voucher_no}（${r.sources} 筆，分出保費 ${num(r.premium)}），請到「傳票管理」過帳`);
+    await calcRi(); await loadRiMaster();
+  });
+  $('btnTrNew').onclick = () => treatyForm(null);
+  $('btnReNew').onclick = () => reinsurerForm(null);
+  $('tab-ri').addEventListener('click', (e) => {
+    const b = e.target;
+    if (b.classList.contains('reEdit')) reinsurerForm(riRef.reinsurers.find((r) => r.code === b.dataset.c));
+    if (b.classList.contains('trEdit')) treatyForm(riRef.treaties.find((t) => t.id === Number(b.dataset.id)));
+    if (b.classList.contains('trDel')) busy(b, async () => {
+      if (!confirm('刪除這一版合約？')) return;
+      await post({ op: 'treatydel', id: Number(b.dataset.id) }); toast('已刪除'); await loadRiMaster();
+    });
+  });
+
+  // ── 再保帳單 ──
+  {
+    const y = Number(today.slice(0, 4));
+    $('rqYear').innerHTML = [y, y - 1, y - 2].map((v) => `<option value="${v}">${v - 1911} 年</option>`).join('');
+    const q = Math.ceil(Number(today.slice(5, 7)) / 3) - 1;   // 預設上一季
+    if (q === 0) { $('rqYear').value = String(y - 1); $('rqQ').value = '4'; } else $('rqQ').value = String(q);
+    $('rqDate').value = roc(today);
+  }
+  const rqQuarter = () => `${$('rqYear').value}Q${$('rqQ').value}`;
+  const qLabel = (q) => `${Number(q.slice(0, 4)) - 1911} 年第 ${q[5]} 季`;
+  async function previewRq() {
+    const d = await get('ristmtpreview', { quarter: rqQuarter() });
+    $('rqOut').innerHTML = `<p>${qLabel(d.quarter)}（${rocShow(d.from)}～${rocShow(d.to)}）${d.ended ? '' : '　<span class="bad">本季尚未結束</span>'}${d.pending ? `　<span class="bad">還有 ${d.pending} 筆待分保，請先開立再保傳票</span>` : ''}</p>
+      ${d.rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>再保人</th><th class="n">明細</th><th class="n">分出保費</th><th class="n">再保佣金</th><th class="n">攤回賠款</th><th class="n">淨額</th></tr></thead><tbody>
+        ${d.rows.map((r) => `<tr><td>${esc(r.reinsurer)} ${esc(r.name)}</td><td class="n">${r.n}</td><td class="n">${num(r.premium)}</td><td class="n">${num(r.commission)}</td><td class="n">${num(r.recovery)}</td>
+          <td class="n money"><b>${num(Math.abs(r.balance))}</b> ${r.balance > 0 ? '應付' : r.balance < 0 ? '應收' : ''}</td></tr>`).join('')}</tbody></table></div>` : empty('本季沒有未出帳單的分保明細')}`;
+  }
+  async function loadRiStmts() {
+    try {
+      const rs = await get('ristmts');
+      $('rqList').innerHTML = rs.length ? `<div class="wrap"><table class="t"><thead><tr><th>帳單號碼</th><th>季別</th><th>再保人</th><th class="n">分出保費</th><th class="n">再保佣金</th><th class="n">攤回賠款</th><th class="n">淨額</th><th>狀態</th><th>結算</th><th></th></tr></thead><tbody>
+        ${rs.map((r) => `<tr><td class="mono"><a href="#" class="rqView" data-id="${r.id}">${esc(r.stmt_no)}</a></td><td>${qLabel(r.quarter)}</td><td>${esc(r.reinsurer)} ${esc(r.name)}</td>
+          <td class="n">${num(r.premium)}</td><td class="n">${num(r.commission)}</td><td class="n">${num(r.recovery)}</td>
+          <td class="n money"><b>${num(Math.abs(r.balance))}</b> ${r.balance > 0 ? '應付' : r.balance < 0 ? '應收' : ''}</td><td>${tag(r.status)}</td>
+          <td>${r.settle_voucher_no ? `${rocShow(r.settle_date)} <a href="#" class="rqV mono" data-no="${esc(r.settle_voucher_no)}">${esc(r.settle_voucher_no)}</a>` : ''}</td>
+          <td>${r.status === '未結' ? `<button type="button" class="small primary rqSettle" data-id="${r.id}">結算</button> <button type="button" class="small rqVoid" data-id="${r.id}">作廢</button>` : ''}</td></tr>`).join('')}
+        </tbody></table></div>` : empty('尚無再保帳單');
+    } catch (e) { $('rqList').innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+  }
+  async function viewRq(id) {
+    const s = await get('ristmt', { id });
+    const kind = { P: '保費', C: '賠款' };
+    modal(`再保帳單 ${s.stmt_no}`, `<div id="rqPrint"><h3>藍天產物保險　再保帳單（Statement of Account）</h3>
+      <p>再保人：${esc(s.reinsurer)} ${esc(s.name)}　${s.tax_id ? `統編 ${esc(s.tax_id)}　` : ''}季別：${qLabel(s.quarter)}　狀態：${esc(s.status)}${s.bank_account ? `　匯款帳戶 ${esc(s.bank_account)}` : ''}</p>
+      <div class="wrap"><table class="t"><thead><tr><th>類別</th><th>日期</th><th>保單號碼</th><th>批單／賠款</th><th>險種</th><th class="n">成分</th><th class="n">保費／賠款(100%)</th><th class="n">分出保費</th><th class="n">再保佣金</th><th class="n">攤回賠款</th></tr></thead><tbody>
+        ${s.lines.map((l) => `<tr><td>${kind[l.src_type]}</td><td>${rocShow(l.adate)}</td><td class="mono">${esc(l.ipolicy1)}</td><td class="mono">${esc(l.ref)}</td><td>${esc(l.prefix)}</td>
+          <td class="n">${pct(l.share)}</td><td class="n">${num(l.base)}</td><td class="n">${nz(l.premium)}</td><td class="n">${nz(l.commission)}</td><td class="n">${nz(l.recovery)}</td></tr>`).join('')}
+        <tr class="sum"><td colspan="7"><b>合計</b></td><td class="n"><b>${num(s.premium)}</b></td><td class="n"><b>${num(s.commission)}</b></td><td class="n"><b>${num(s.recovery)}</b></td></tr>
+        <tr class="sum"><td colspan="7"><b>淨額（分出保費 − 再保佣金 − 攤回賠款）</b></td><td class="n" colspan="3"><b>${num(Math.abs(s.balance))} ${s.balance > 0 ? '本公司應付' : s.balance < 0 ? '本公司應收' : ''}</b></td></tr>
+      </tbody></table></div></div>
+      <div class="form-actions"><button type="button" id="rqCsv">匯出明細</button><button type="button" id="rqPrintBtn">列印</button></div>`, true);
+    $('rqCsv').onclick = () => csv(`${s.stmt_no}.csv`, [['類別', '日期', '保單號碼', '批單／賠款', '險種', '成分', '保費／賠款', '分出保費', '再保佣金', '攤回賠款'],
+      ...s.lines.map((l) => [kind[l.src_type], roc(l.adate), l.ipolicy1, l.ref, l.prefix, l.share, l.base, l.premium, l.commission, l.recovery])]);
+    $('rqPrintBtn').onclick = () => {
+      const w = window.open('', '_blank');
+      w.document.write(`<html><head><meta charset="utf-8"><title>${esc(s.stmt_no)}</title><link rel="stylesheet" href="/style.css"></head><body style="padding:16px">${$('rqPrint').innerHTML}</body></html>`);
+      w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
+    };
+  }
+  $('btnRqPreview').onclick = (e) => busy(e.target, previewRq);
+  $('btnRqCreate').onclick = (e) => busy(e.target, async () => {
+    if (!confirm(`產生 ${qLabel(rqQuarter())} 再保帳單（每家再保人一張）？`)) return;
+    const r = await post({ op: 'ristmtcreate', quarter: rqQuarter() });
+    toast(`已產生 ${r.stmts.length} 張再保帳單`); await previewRq(); await loadRiStmts();
+  });
+  $('tab-ristmt').addEventListener('click', (e) => {
+    const b = e.target;
+    if (b.classList.contains('rqView')) { e.preventDefault(); busy(b, () => viewRq(Number(b.dataset.id))); }
+    if (b.classList.contains('rqV')) { e.preventDefault(); openVoucher(b.dataset.no); }
+    if (b.classList.contains('rqVoid')) busy(b, async () => {
+      if (!confirm('作廢這張再保帳單？明細會放回，可重新產生。')) return;
+      await post({ op: 'ristmtvoid', id: Number(b.dataset.id) }); toast('已作廢'); await loadRiStmts();
+    });
+    if (b.classList.contains('rqSettle')) busy(b, async () => {
+      if (!confirm(`以 ${$('rqDate').value} 結算這張再保帳單？會立銀行存款收支並開立傳票。`)) return;
+      const r = await post({ op: 'ristmtsettle', id: Number(b.dataset.id), date: $('rqDate').value.trim() });
+      toast(`已結算，${r.vkind} ${r.voucher_no}，請到「傳票管理」過帳`); await loadRiStmts();
+    });
+  });
+
   // ═════════ 營業稅 ═════════
   {
     const m = Number(today.slice(5, 7));
@@ -814,8 +979,8 @@
         ${row('<b>（1）保費收入合計（應稅）</b>', d.premium)}
         ${row('（2）再保費收入（尚無再保業務）', d.reins_in)}
         ${row('（3）佣金及手續費收入', d.commission_in)}
-        ${row('（4）減：分出保費', d.ceded)}
-        ${row('（5）減：自留賠款（不含強制險賠款）', d.claims)}
+        ${row('（4）減：分出保費（比例再保）', d.ceded)}
+        ${row(`（5）減：自留賠款＝賠款 ${num(d.gross_claims)} − 攤回再保賠款 ${num(d.recovery)}（不含強制險）`, d.claims)}
         ${row('<b>銷售額＝（1）＋（2）＋（3）−（4）−（5）</b>', d.sales, 'sum')}
         ${row(`<b>應納稅額＝銷售額 × ${d.rate * 100}%</b>`, d.tax, 'sum')}
         ${row('減：本期已計提（舊版出單逐張計提）', d.booked)}
@@ -946,6 +1111,7 @@
     CM: { name: '應付佣金', base: '最早出單日', cols: [
       ['受款人代號', (r) => r.ref, 'mono'], ['名稱', (r) => r.payee_name || ''], ['身分別', (r) => ({ E: '公司業代', B: '保經' }[r.agent_type] || '')],
       ['未收費（不可付）', (r) => r.unreceived, 'n', nz], ['已收費（可付）', (r) => r.payable, 'n', nz], ['已彙計', (r) => r.grouped, 'n', nz]] },
+    RI: { name: '再保往來', base: '最後交易日', cols: [['再保人代號', (r) => r.ref, 'mono'], ['名稱', (r) => r.payee_name || '']] },
   };
   $('btnSub').onclick = (e) => busy(e.target, async () => {
     sData = await get('sub', { kind: $('sKind').value, asof: $('sAsof').value });
@@ -956,7 +1122,7 @@
       <div class="card"><small>${esc(d.account.code)} ${esc(d.account.name || '')}</small><b>${num(d.total)}</b><small>子帳合計（截至 ${rocShow(d.asof)}）</small></div>
       <div class="card"><small>總帳餘額</small><b>${num(d.gl_balance)}</b><small class="${d.reconciled ? 'ok' : 'bad'}">${d.reconciled ? '子帳＝總帳' : `差額 ${num(d.total - d.gl_balance)}`}</small></div>
       ${order.filter((k) => d.aging[k]).map((k) => `<div class="card"><small>${k}</small><b>${num(d.aging[k])}</b></div>`).join('')}</div>
-      <p class="hint">只含已過帳傳票。帳齡以${cfg.base}起算。${d.kind === 'CM' ? '應付佣金依受款人（保經代號／公司業代代號）；未收費、可付、已彙計為佣金帳款檔中已立帳未支付的金額。' : ''}</p>`;
+      <p class="hint">只含已過帳傳票。帳齡以${cfg.base}起算。${d.kind === 'RI' ? '再保往來淨額＝應付再保往來（分出保費）− 應收再保往來（再保佣金、攤回賠款）；正數為應付再保人，負數為應收。' : ''}${d.kind === 'CM' ? '應付佣金依受款人（保經代號／公司業代代號）；未收費、可付、已彙計為佣金帳款檔中已立帳未支付的金額。' : ''}</p>`;
     if (!d.items.length) { $('sOut').innerHTML = head + empty('沒有未沖銷的餘額'); return; }
     $('sOut').innerHTML = head + `<div class="wrap"><table class="t"><thead><tr>
       ${cfg.cols.map(([h, , c]) => `<th class="${c === 'n' ? 'n' : c === 'c' ? 'c' : ''}">${h}</th>`).join('')}

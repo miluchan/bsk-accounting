@@ -244,6 +244,21 @@ const handlers = {
           return ok(await db.createRefund(f, user.c));
         }
         case 'reservecreate': return ok(await db.reserveCreate(period(body.period), user.c));
+        case 'ricreate': return ok(await db.riCreate(period(body.period), user.c));
+        case 'risave': return ok(await db.saveReinsurer(body || {}));
+        case 'treatysave': {
+          const eff = isoDate(body.eff_from);
+          if (!eff) throw new HttpError(400, '生效日格式錯誤（民國 7 碼）');
+          return ok(await db.saveTreaty({ ...body, eff_from: eff }, user.c));
+        }
+        case 'treatydel': return ok(await db.deleteTreaty(Number(body.id)));
+        case 'ristmtcreate': return ok(await db.riStmtCreate(String(body.quarter || ''), user.c));
+        case 'ristmtvoid': return ok(await db.riStmtVoid(Number(body.id)));
+        case 'ristmtsettle': {
+          const d = body.date ? isoDate(body.date) : null;
+          if (body.date && !d) throw new HttpError(400, '結算日格式錯誤（民國 7 碼）');
+          return ok(await db.riStmtSettle(Number(body.id), d, user.c));
+        }
         case 'vatcreate': return ok(await db.vatCreate(period(body.period), user.c));
         case 'vatpay': {
           const d = body.pay_date ? isoDate(body.pay_date) : null;
@@ -317,7 +332,7 @@ const handlers = {
       case 'periods': return ok(await db.listPeriods());
       case 'trial': return ok(await db.trialBalance(period(query.period), query.unposted === '1'));
       case 'sub': {
-        const kind = ['AP', 'CM'].includes(query.kind) ? query.kind : 'AR';
+        const kind = ['AP', 'CM', 'RI'].includes(query.kind) ? query.kind : 'AR';
         const asof = isoDate(query.asof) || db.taipeiToday();
         return ok(await db.subledger(kind, asof));
       }
@@ -340,6 +355,12 @@ const handlers = {
       }
       case 'brokers': return ok(await db.listBrokers());
       case 'reserve': return ok(await db.reservePreview(period(query.period)));
+      case 'ri': return ok(await db.riPreview(period(query.period)));
+      case 'reinsurers': return ok(await db.listReinsurers());
+      case 'treaties': return ok(await db.listTreaties());
+      case 'ristmtpreview': return ok(await db.riStmtPreview(String(query.quarter || '')));
+      case 'ristmts': return ok(await db.listRiStmts());
+      case 'ristmt': return ok(await db.getRiStmt(Number(query.id)));
       case 'vat': return ok(await db.vatPreview(period(query.period)));
       case 'vats': return ok(await db.listVatRuns());
       case 'refundable': return ok(await db.listRefundable(txt(query.kw, 20)));

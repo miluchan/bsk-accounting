@@ -116,3 +116,6 @@ h3.sec small { font-weight: 400; margin-left: 6px; }
 .tag.已確認 { background: #fff3cd; color: #7a5b00; }
 .t td button { white-space: nowrap; }
 tr.sum td { background: #f3f6fb; }
+.tag.未結 { background: #fff3cd; color: #7a5b00; }
+.tag.已結清 { background: #dcefdc; color: var(--ok); }
+.tag.作廢 { background: #eee; color: #888; text-decoration: line-through; }

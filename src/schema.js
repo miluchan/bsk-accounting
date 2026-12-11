@@ -236,4 +236,108 @@ CREATE TABLE IF NOT EXISTS vat_run (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS vat_run_u1 ON vat_run (period) WHERE status = '有效';
+-- ═════════ 再保（比例性再保分出：合約、分保明細、再保帳單）═════════
+INSERT INTO gl_accounts (code, name, category, dc) VALUES
+  ('1161', '應收再保往來款',             '資產', 'D'),
+  ('2161', '應付再保往來款',             '負債', 'C'),
+  ('4301', '再保佣金收入',               '收入', 'C'),
+  ('4311', '攤回再保賠款－火災保險',     '收入', 'C'),
+  ('4312', '攤回再保賠款－任意汽車保險', '收入', 'C'),
+  ('4313', '攤回再保賠款－旅行平安保險', '收入', 'C'),
+  ('5301', '再保費支出－火災保險',       '費用', 'D'),
+  ('5302', '再保費支出－任意汽車保險',   '費用', 'D'),
+  ('5303', '再保費支出－旅行平安保險',   '費用', 'D')
+ON CONFLICT (code) DO NOTHING;
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS claim_code  VARCHAR(10);
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS ri_exp_code VARCHAR(10);
+ALTER TABLE gl_premium_map ADD COLUMN IF NOT EXISTS ri_rec_code VARCHAR(10);
+UPDATE gl_premium_map SET claim_code = '5111' WHERE prefix = 'CC' AND claim_code IS NULL;
+UPDATE gl_premium_map SET claim_code = '5112' WHERE prefix = 'AC' AND claim_code IS NULL;
+UPDATE gl_premium_map SET ri_exp_code = '5301', ri_rec_code = '4311' WHERE prefix = 'PF' AND ri_exp_code IS NULL;
+UPDATE gl_premium_map SET ri_exp_code = '5302', ri_rec_code = '4312' WHERE prefix = 'AC' AND ri_exp_code IS NULL;
+UPDATE gl_premium_map SET ri_exp_code = '5303', ri_rec_code = '4313' WHERE prefix = 'TA' AND ri_exp_code IS NULL;
+INSERT INTO gl_account_map (map_key, account_code, note) VALUES
+  ('RI_AR',   '1161', '應收再保往來款（再保佣金、攤回賠款）'),
+  ('RI_AP',   '2161', '應付再保往來款（分出保費）'),
+  ('RI_COMM', '4301', '再保佣金收入')
+ON CONFLICT (map_key) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS ri_reinsurer (
+  code         VARCHAR(4)   PRIMARY KEY,               -- R001
+  name         VARCHAR(60)  NOT NULL,
+  tax_id       VARCHAR(10)  NOT NULL DEFAULT '',
+  contact      VARCHAR(30)  NOT NULL DEFAULT '',
+  phone        VARCHAR(20)  NOT NULL DEFAULT '',
+  bank_account VARCHAR(40)  NOT NULL DEFAULT '',
+  active       BOOLEAN      NOT NULL DEFAULT TRUE,
+  updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ri_treaty (
+  id          BIGSERIAL    PRIMARY KEY,
+  prefix      VARCHAR(4)   NOT NULL,                   -- 險種字軌 PF／AC／TA
+  eff_from    DATE         NOT NULL,                   -- 生效日：保單出單日在此日（含）之後、下一版之前適用
+  comm_rate   NUMERIC(6,4) NOT NULL DEFAULT 0,         -- 再保佣金率
+  note        VARCHAR(100) NOT NULL DEFAULT '',
+  created_by  VARCHAR(10)  NOT NULL DEFAULT '',
+  updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  UNIQUE (prefix, eff_from)
+);
+CREATE TABLE IF NOT EXISTS ri_treaty_share (
+  treaty_id   BIGINT       NOT NULL REFERENCES ri_treaty(id) ON DELETE CASCADE,
+  reinsurer   VARCHAR(4)   NOT NULL REFERENCES ri_reinsurer(code),
+  share       NUMERIC(7,4) NOT NULL,                   -- 占 100% 的成分（0.1000＝10%）
+  PRIMARY KEY (treaty_id, reinsurer)
+);
+CREATE TABLE IF NOT EXISTS ri_stmt (
+  id           BIGSERIAL    PRIMARY KEY,
+  stmt_no      VARCHAR(16)  NOT NULL UNIQUE,           -- RS2026Q1R001（作廢後重產加 -2…）
+  reinsurer    VARCHAR(4)   NOT NULL REFERENCES ri_reinsurer(code),
+  quarter      CHAR(6)      NOT NULL,                  -- 2026Q1
+  premium      NUMERIC(16,0) NOT NULL DEFAULT 0,       -- 分出保費
+  commission   NUMERIC(16,0) NOT NULL DEFAULT 0,       -- 再保佣金
+  recovery     NUMERIC(16,0) NOT NULL DEFAULT 0,       -- 攤回賠款
+  balance      NUMERIC(16,0) NOT NULL DEFAULT 0,       -- 淨額＝分出保費 − 再保佣金 − 攤回賠款（正：應付再保人；負：應收）
+  status       VARCHAR(4)   NOT NULL DEFAULT '未結',   -- 未結 / 已結清 / 作廢
+  settle_date  DATE,
+  settle_voucher_no VARCHAR(16),
+  bank_txn_id  BIGINT,
+  created_by   VARCHAR(10)  NOT NULL DEFAULT '',
+  created_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ri_cession (
+  id          BIGSERIAL    PRIMARY KEY,
+  src_type    CHAR(1)      NOT NULL,                   -- P 保費（帳款檔 id）／C 賠款（結案明細 id）
+  src_id      BIGINT       NOT NULL,
+  adate       DATE         NOT NULL,                   -- 出單日／結案日
+  ipolicy1    VARCHAR(20)  NOT NULL DEFAULT '',
+  ref         VARCHAR(20)  NOT NULL DEFAULT '',        -- 批單號碼／賠款號碼
+  prefix      VARCHAR(4)   NOT NULL,
+  treaty_id   BIGINT       NOT NULL REFERENCES ri_treaty(id),
+  reinsurer   VARCHAR(4)   NOT NULL REFERENCES ri_reinsurer(code),
+  share       NUMERIC(7,4) NOT NULL,
+  base        NUMERIC(16,0) NOT NULL DEFAULT 0,        -- 簽單保費／賠款（100%）
+  premium     NUMERIC(16,0) NOT NULL DEFAULT 0,        -- 分出保費
+  commission  NUMERIC(16,0) NOT NULL DEFAULT 0,        -- 再保佣金
+  recovery    NUMERIC(16,0) NOT NULL DEFAULT 0,        -- 攤回賠款
+  voucher_no  VARCHAR(16)  NOT NULL,
+  stmt_id     BIGINT       REFERENCES ri_stmt(id),
+  UNIQUE (src_type, src_id, reinsurer)
+);
+CREATE INDEX IF NOT EXISTS ri_cession_x1 ON ri_cession (adate);
+CREATE INDEX IF NOT EXISTS ri_cession_x2 ON ri_cession (voucher_no);
+CREATE INDEX IF NOT EXISTS ri_cession_x3 ON ri_cession (stmt_id);
+-- 預設合約（只在還沒有任何合約時建立；名稱、成分請在「再保」分頁修改）
+INSERT INTO ri_reinsurer (code, name) VALUES ('R001', '甲再保險公司'), ('R002', '乙再保險公司') ON CONFLICT (code) DO NOTHING;
+DO $$
+DECLARE t BIGINT;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM ri_treaty) THEN
+    INSERT INTO ri_treaty (prefix, eff_from, comm_rate, note) VALUES ('PF', '2026-01-01', 0.15, '住火比例再保 20%'); t := currval('ri_treaty_id_seq');
+    INSERT INTO ri_treaty_share VALUES (t, 'R001', 0.10), (t, 'R002', 0.10);
+    INSERT INTO ri_treaty (prefix, eff_from, comm_rate, note) VALUES ('AC', '2026-01-01', 0.15, '任意車險比例再保 25%'); t := currval('ri_treaty_id_seq');
+    INSERT INTO ri_treaty_share VALUES (t, 'R001', 0.15), (t, 'R002', 0.10);
+    INSERT INTO ri_treaty (prefix, eff_from, comm_rate, note) VALUES ('TA', '2026-01-01', 0.15, '旅平比例再保 20%'); t := currval('ri_treaty_id_seq');
+    INSERT INTO ri_treaty_share VALUES (t, 'R001', 0.10), (t, 'R002', 0.10);
+  END IF;
+END $$;
 `;

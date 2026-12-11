@@ -24,6 +24,8 @@
   <button role="tab" data-tab="stmt">佣金對帳單</button>
   <button role="tab" data-tab="broker">保經資料</button>
   <button role="tab" data-tab="reserve">準備金</button>
+  <button role="tab" data-tab="ri">再保</button>
+  <button role="tab" data-tab="ristmt">再保帳單</button>
   <button role="tab" data-tab="vat">營業稅</button>
   <button role="tab" data-tab="close">月結</button>
   <button role="tab" data-tab="trial">科目餘額表</button>
@@ -170,6 +172,35 @@
     <div id="rsOut"></div>
   </section>
 
+  <!-- 再保 -->
+  <section id="tab-ri" class="panel hidden">
+    <div class="bar">
+      <label>月份 <input id="riMonth" class="d5" maxlength="5" inputmode="numeric"></label>
+      <button type="button" id="btnRiCalc">計算</button>
+      <button type="button" id="btnRiCreate" class="primary">開立再保傳票</button>
+    </div>
+    <p class="hint">比例性再保分出：分出保費＝簽單保費 × 成分，再保佣金＝分出保費 × 佣金率，攤回賠款＝結案賠款 × 成分；批減、退保為負數。適用合約依「保單出單日」（批單、賠款看原保單）。強制險不分出。傳票日期為月底，到月底為止還沒分保的（含之前月份）一起補提：借 再保費支出／貸 應付再保往來；借 應收再保往來／貸 再保佣金收入、攤回再保賠款。每月要開立並過帳才能月結。</p>
+    <div id="riOut"></div>
+    <h3 class="sec">再保合約 <button type="button" id="btnTrNew" class="small">新增合約版本</button></h3>
+    <div id="trList"></div>
+    <h3 class="sec">再保人 <button type="button" id="btnReNew" class="small">新增再保人</button></h3>
+    <div id="reList"></div>
+  </section>
+
+  <!-- 再保帳單 -->
+  <section id="tab-ristmt" class="panel hidden">
+    <div class="bar">
+      <label>季別 <select id="rqYear"></select> <select id="rqQ"><option value="1">第 1 季</option><option value="2">第 2 季</option><option value="3">第 3 季</option><option value="4">第 4 季</option></select></label>
+      <button type="button" id="btnRqPreview">預覽</button>
+      <button type="button" id="btnRqCreate" class="primary">產生再保帳單</button>
+      <label>結算日 <input id="rqDate" class="d7" maxlength="7" inputmode="numeric"></label>
+    </div>
+    <p class="hint">季帳：每家再保人一張，列出該季（依出單日／結案日）已開再保傳票的分保明細。淨額＝分出保費 − 再保佣金 − 攤回賠款；正數付給再保人（支出傳票），負數向再保人收款（收入傳票），同時立銀行存款收支。季末之後才能產生；帳單未結清前可作廢重產，已結清要先作廢或沖正結算傳票。</p>
+    <div id="rqOut"></div>
+    <h3 class="sec">再保帳單</h3>
+    <div id="rqList"></div>
+  </section>
+
   <!-- 營業稅 -->
   <section id="tab-vat" class="panel hidden">
     <div class="bar">
@@ -211,7 +242,7 @@
   <!-- 子帳 -->
   <section id="tab-sub" class="panel hidden">
     <div class="bar">
-      <label>子帳 <select id="sKind"><option value="AR">應收保費（依保單）</option><option value="AP">應付保險賠款（依賠款）</option><option value="CM">應付佣金（依受款人）</option></select></label>
+      <label>子帳 <select id="sKind"><option value="AR">應收保費（依保單）</option><option value="AP">應付保險賠款（依賠款）</option><option value="CM">應付佣金（依受款人）</option><option value="RI">再保往來（依再保人）</option></select></label>
       <label>截至 <input id="sAsof" class="d7" maxlength="7" inputmode="numeric"></label>
       <button type="button" id="btnSub" class="primary">查詢</button>
       <button type="button" id="btnSubCsv">匯出 CSV</button>
