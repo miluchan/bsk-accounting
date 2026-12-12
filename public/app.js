@@ -978,7 +978,7 @@
         ${d.lines.filter((l) => l.taxable).map((l) => row(`保費收入－${esc(l.prefix)} ${esc(l.label)}（${l.rows} 筆）`, l.premium)).join('')}
         ${row('<b>（1）保費收入合計（應稅）</b>', d.premium)}
         ${row('（2）再保費收入（尚無再保業務）', d.reins_in)}
-        ${row('（3）佣金及手續費收入', d.commission_in)}
+        ${row('（3）佣金及手續費收入（再保佣金收入）', d.commission_in)}
         ${row('（4）減：分出保費（比例再保）', d.ceded)}
         ${row(`（5）減：自留賠款＝賠款 ${num(d.gross_claims)} − 攤回再保賠款 ${num(d.recovery)}（不含強制險）`, d.claims)}
         ${row('<b>銷售額＝（1）＋（2）＋（3）−（4）−（5）</b>', d.sales, 'sum')}

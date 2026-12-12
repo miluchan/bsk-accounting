@@ -1440,8 +1440,8 @@ async function vatCompute(client, period) {
   const claimLines = cl.map((r) => ({ kind: r.kind, cases: r.n, amount: Number(r.amt), deduct: r.kind !== CC_CLAIM_CODE }));
   const grossClaims = claimLines.filter((x) => x.deduct).reduce((t, x) => t + x.amount, 0);
   const reinsIn = 0;        // 再保費收入（分進業務，稅率 1%）：尚無
-  const commissionIn = 0;
   const ri = await riAmounts(client, p.from, p.to);
+  const commissionIn = ri.commission;   // 各項佣金及手續費收入：再保佣金收入
   const ceded = ri.ceded;   // 分出保費
   const recovery = ri.recovery;
   const claims = grossClaims - recovery;   // 自留賠款＝賠款 − 攤回再保賠款
@@ -1660,11 +1660,13 @@ const riSum = (items) => {
 
 /** 期間內分出保費、攤回賠款（已分保＋待分保；給營業稅用） */
 async function riAmounts(client, from, to) {
-  if (!(await riReady(client))) return { ceded: 0, recovery: 0 };
+  if (!(await riReady(client))) return { ceded: 0, recovery: 0, commission: 0 };
   const { rows: [a] } = await client.query(
-    `SELECT COALESCE(SUM(premium), 0)::bigint AS p, COALESCE(SUM(recovery), 0)::bigint AS r FROM ri_cession WHERE adate BETWEEN $1 AND $2 AND prefix <> 'CC'`, [from, to]);
+    `SELECT COALESCE(SUM(premium), 0)::bigint AS p, COALESCE(SUM(recovery), 0)::bigint AS r, COALESCE(SUM(commission), 0)::bigint AS c
+       FROM ri_cession WHERE adate BETWEEN $1 AND $2 AND prefix <> 'CC'`, [from, to]);
   const { items } = await riPending(client, to, from);
-  return { ceded: Number(a.p) + items.reduce((t, x) => t + x.premium, 0), recovery: Number(a.r) + items.reduce((t, x) => t + x.recovery, 0) };
+  const add = (k) => items.reduce((t, x) => t + x[k], 0);
+  return { ceded: Number(a.p) + add('premium'), recovery: Number(a.r) + add('recovery'), commission: Number(a.c) + add('commission') };
 }
 
 async function riPreview(period) {
@@ -1924,6 +1926,9 @@ async function riStmtSettle(id, date, user) {
     if (!s0) throw new DbError(404, '找不到再保帳單');
     const s = riStmtRow(s0);
     if (s.status !== '未結') throw new DbError(409, `帳單${s.status}`);
+    const { rows: unposted } = await client.query(
+      `SELECT DISTINCT c.voucher_no FROM ri_cession c JOIN gl_voucher v ON v.voucher_no = c.voucher_no WHERE c.stmt_id = $1 AND v.status <> '已過帳'`, [id]);
+    if (unposted.length) throw new DbError(409, `再保傳票 ${unposted.map((r) => r.voucher_no.trim()).join('、')} 尚未過帳，請先過帳再結算`);
     const gl = await loadGl(client);
     const AR = gl.map.RI_AR || '1161', AP = gl.map.RI_AP || '2161';
     const { rows: [bk] } = await client.query('SELECT bank_code, account_code FROM bank_accounts WHERE is_default AND active LIMIT 1');

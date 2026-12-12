@@ -108,6 +108,9 @@ test('再保分出', async () => {
   const det = (await acct('GET', { op: 'ristmt', id: s1.id })).data;
   assert.deepStrictEqual(det.lines.map((l) => [l.src_type, l.ipolicy1, l.premium, l.commission]), [['P', ac, 1500, 225]]);
 
+  await sql(`UPDATE gl_voucher SET status = '已開立' WHERE voucher_no = '${c.data.voucher_no}'`);
+  assert.match((await acct('POST', { op: 'ristmtsettle', id: s1.id })).data.error, /尚未過帳/);
+  await sql(`UPDATE gl_voucher SET status = '已過帳' WHERE voucher_no = '${c.data.voucher_no}'`);
   let st = await acct('POST', { op: 'ristmtsettle', id: s1.id });
   assert.strictEqual(st.status, 200, JSON.stringify(st.data));
   assert.strictEqual(st.data.vkind, '支出傳票');
