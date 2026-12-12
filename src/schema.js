@@ -340,4 +340,110 @@ BEGIN
     INSERT INTO ri_treaty_share VALUES (t, 'R001', 0.10), (t, 'R002', 0.10);
   END IF;
 END $$;
+-- ═════════ 會計科目表（保險業財報格式，傳統制；v1.9）═════════
+ALTER TABLE gl_accounts ALTER COLUMN category TYPE VARCHAR(4);
+ALTER TABLE gl_accounts ADD COLUMN IF NOT EXISTS fs_line VARCHAR(30) NOT NULL DEFAULT '';   -- 財報項目
+ALTER TABLE gl_accounts ADD COLUMN IF NOT EXISTS ctrl    BOOLEAN     NOT NULL DEFAULT FALSE; -- 系統控制科目（有子帳或由作業自動計算），人工傳票不可用（開帳除外）
+ALTER TABLE gl_accounts ADD COLUMN IF NOT EXISTS note    VARCHAR(100) NOT NULL DEFAULT '';
+INSERT INTO gl_accounts (code, name, category, dc) VALUES
+  ('1101', '庫存現金', '資產', 'D'), ('1102', '零用金', '資產', 'D'), ('1114', '約當現金－三個月內定期存款', '資產', 'D'),
+  ('1131', '應收票據', '資產', 'D'), ('1141', '應收利息', '資產', 'D'), ('1142', '其他應收款', '資產', 'D'),
+  ('1171', '預付費用', '資產', 'D'), ('1172', '預付款項', '資產', 'D'), ('1181', '本期所得稅資產', '資產', 'D'),
+  ('1211', '透過損益按公允價值衡量之金融資產', '資產', 'D'), ('1212', '透過其他綜合損益按公允價值衡量之金融資產', '資產', 'D'),
+  ('1213', '按攤銷後成本衡量之金融資產', '資產', 'D'), ('1221', '定期存款（三個月以上）', '資產', 'D'),
+  ('1231', '再保險合約資產－分出未滿期保費準備', '資產', 'D'), ('1232', '再保險合約資產－分出賠款準備', '資產', 'D'),
+  ('1301', '土地', '資產', 'D'), ('1302', '房屋及建築', '資產', 'D'), ('1303', '電腦設備', '資產', 'D'),
+  ('1304', '運輸設備', '資產', 'D'), ('1305', '辦公設備', '資產', 'D'), ('1306', '租賃改良', '資產', 'D'),
+  ('1312', '累計折舊－房屋及建築', '資產', 'C'), ('1313', '累計折舊－電腦設備', '資產', 'C'), ('1314', '累計折舊－運輸設備', '資產', 'C'),
+  ('1315', '累計折舊－辦公設備', '資產', 'C'), ('1316', '累計折舊－租賃改良', '資產', 'C'),
+  ('1351', '使用權資產', '資產', 'D'), ('1352', '累計折舊－使用權資產', '資產', 'C'),
+  ('1401', '電腦軟體', '資產', 'D'), ('1402', '累計攤銷－電腦軟體', '資產', 'C'),
+  ('1451', '遞延所得稅資產', '資產', 'D'),
+  ('1501', '存出保證金', '資產', 'D'), ('1511', '存出保證金－營業保證金（繳存國庫）', '資產', 'D'), ('1591', '其他資產', '資產', 'D'),
+  ('2101', '應付票據', '負債', 'C'), ('2111', '應付費用', '負債', 'C'), ('2112', '其他應付款', '負債', 'C'),
+  ('2181', '預收款項', '負債', 'C'), ('2182', '代收款項', '負債', 'C'), ('2191', '本期所得稅負債', '負債', 'C'),
+  ('2301', '租賃負債', '負債', 'C'), ('2401', '遞延所得稅負債', '負債', 'C'), ('2501', '存入保證金', '負債', 'C'), ('2591', '其他負債', '負債', 'C'),
+  ('3101', '普通股股本', '權益', 'C'), ('3201', '資本公積－股本溢價', '權益', 'C'),
+  ('3301', '法定盈餘公積', '權益', 'C'), ('3302', '特別盈餘公積', '權益', 'C'), ('3311', '未分配盈餘（累積虧損）', '權益', 'C'),
+  ('3401', '其他權益－透過其他綜合損益按公允價值衡量之金融資產未實現評價損益', '權益', 'C'),
+  ('4132', '保費收入－其他財產保險', '收入', 'C'),
+  ('4401', '利息收入', '收入', 'C'), ('4402', '金融資產評價利益', '收入', 'C'), ('4403', '處分投資利益', '收入', 'C'),
+  ('4404', '兌換利益', '收入', 'C'), ('4405', '股利收入', '收入', 'C'), ('4501', '其他營業收入', '收入', 'C'),
+  ('5113', '保險賠款－火災保險', '費用', 'D'), ('5114', '保險賠款－旅行平安保險', '費用', 'D'),
+  ('5131', '承保費用', '費用', 'D'),
+  ('5401', '金融資產評價損失', '費用', 'D'), ('5402', '處分投資損失', '費用', 'D'), ('5403', '兌換損失', '費用', 'D'), ('5501', '其他營業支出', '費用', 'D'),
+  ('6101', '薪資支出', '費用', 'D'), ('6102', '租金支出', '費用', 'D'), ('6103', '文具用品', '費用', 'D'), ('6104', '旅費', '費用', 'D'),
+  ('6105', '運費', '費用', 'D'), ('6106', '郵電費', '費用', 'D'), ('6107', '修繕費', '費用', 'D'), ('6108', '廣告費', '費用', 'D'),
+  ('6109', '水電瓦斯費', '費用', 'D'), ('6110', '保險費', '費用', 'D'), ('6111', '交際費', '費用', 'D'), ('6112', '捐贈', '費用', 'D'),
+  ('6113', '稅捐', '費用', 'D'), ('6114', '折舊', '費用', 'D'), ('6115', '攤銷', '費用', 'D'), ('6116', '職工福利', '費用', 'D'),
+  ('6117', '勞務費', '費用', 'D'), ('6118', '退休金', '費用', 'D'), ('6119', '資訊費用', '費用', 'D'), ('6120', '訓練費', '費用', 'D'),
+  ('6121', '會費及規費', '費用', 'D'), ('6199', '其他費用', '費用', 'D'),
+  ('7101', '營業外收入－其他', '收入', 'C'), ('7102', '處分不動產及設備利益', '收入', 'C'),
+  ('7201', '營業外支出－其他', '費用', 'D'), ('7202', '處分不動產及設備損失', '費用', 'D'),
+  ('8101', '所得稅費用（利益）', '費用', 'D')
+ON CONFLICT (code) DO NOTHING;
+-- 財報項目（傳統制：資產負債表、綜合損益表）
+UPDATE gl_accounts SET fs_line = CASE
+  WHEN code IN ('1101', '1102', '1113', '1114') THEN '現金及約當現金'
+  WHEN code IN ('1131', '1141', '1142', '1151', '1161') THEN '應收款項'
+  WHEN code IN ('1171', '1172') THEN '預付款項'
+  WHEN code = '1181' THEN '本期所得稅資產'
+  WHEN code BETWEEN '1211' AND '1229' THEN '投資'
+  WHEN code BETWEEN '1231' AND '1239' THEN '再保險合約資產'
+  WHEN code BETWEEN '1301' AND '1339' THEN '不動產及設備'
+  WHEN code BETWEEN '1351' AND '1359' THEN '使用權資產'
+  WHEN code BETWEEN '1401' AND '1449' THEN '無形資產'
+  WHEN code = '1451' THEN '遞延所得稅資產'
+  WHEN code BETWEEN '1501' AND '1599' THEN '其他資產'
+  WHEN code BETWEEN '2101' AND '2189' THEN '應付款項'
+  WHEN code = '2191' THEN '本期所得稅負債'
+  WHEN code BETWEEN '2201' AND '2299' THEN '保險負債'
+  WHEN code BETWEEN '2301' AND '2399' THEN '租賃負債'
+  WHEN code BETWEEN '2401' AND '2499' THEN '遞延所得稅負債'
+  WHEN code BETWEEN '2501' AND '2599' THEN '其他負債'
+  WHEN code BETWEEN '3101' AND '3199' THEN '股本'
+  WHEN code BETWEEN '3201' AND '3299' THEN '資本公積'
+  WHEN code BETWEEN '3301' AND '3399' THEN '保留盈餘'
+  WHEN code BETWEEN '3401' AND '3499' THEN '其他權益'
+  WHEN code BETWEEN '4101' AND '4199' THEN '保費收入'
+  WHEN code BETWEEN '4201' AND '4299' THEN '收回各項責任準備'
+  WHEN code = '4301' THEN '佣金及手續費收入'
+  WHEN code BETWEEN '4311' AND '4319' THEN '攤回再保賠款'
+  WHEN code = '4401' THEN '利息收入'
+  WHEN code = '4402' THEN '金融資產評價利益'
+  WHEN code = '4403' THEN '處分投資利益'
+  WHEN code = '4404' THEN '兌換利益'
+  WHEN code IN ('4405', '4501') THEN '其他營業收入'
+  WHEN code BETWEEN '5101' AND '5119' THEN '保險賠款'
+  WHEN code BETWEEN '5121' AND '5129' THEN '佣金及手續費支出'
+  WHEN code = '5131' THEN '其他營業支出'
+  WHEN code = '5191' THEN '業務、總務及管理費用'
+  WHEN code BETWEEN '5201' AND '5299' THEN '提存各項責任準備'
+  WHEN code BETWEEN '5301' AND '5399' THEN '再保費支出'
+  WHEN code = '5401' THEN '金融資產評價損失'
+  WHEN code = '5402' THEN '處分投資損失'
+  WHEN code = '5403' THEN '兌換損失'
+  WHEN code = '5501' THEN '其他營業支出'
+  WHEN code BETWEEN '6101' AND '6999' THEN '業務、總務及管理費用'
+  WHEN code BETWEEN '7101' AND '7199' THEN '營業外收入'
+  WHEN code BETWEEN '7201' AND '7299' THEN '營業外支出'
+  WHEN code BETWEEN '8101' AND '8199' THEN '所得稅費用'
+  ELSE fs_line END
+WHERE fs_line = '';
+-- 系統控制科目：有子帳、或由準備金／營業稅／再保作業自動計算
+UPDATE gl_accounts SET ctrl = TRUE
+ WHERE code IN ('1151', '1161', '2131', '2141', '2151', '2161') OR code BETWEEN '2201' AND '2299'
+    OR code BETWEEN '4201' AND '4299' OR code BETWEEN '5201' AND '5299';
+UPDATE gl_accounts SET note = '依保險法繳存國庫之營業保證金（比例請依法規確認）' WHERE code = '1511' AND note = '';
+UPDATE gl_accounts SET note = '年度結帳時結轉本期損益' WHERE code = '3311' AND note = '';
+CREATE TABLE IF NOT EXISTS gl_period_log (
+  id         BIGSERIAL   PRIMARY KEY,
+  period     CHAR(7)     NOT NULL,
+  action     VARCHAR(6)  NOT NULL,                     -- 結帳 / 取消結帳
+  reason     VARCHAR(100) NOT NULL DEFAULT '',
+  user_code  VARCHAR(10) NOT NULL DEFAULT '',
+  at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE gl_voucher ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(10) NOT NULL DEFAULT '';   -- 將來分權：覆核人
+ALTER TABLE gl_voucher ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
 `;

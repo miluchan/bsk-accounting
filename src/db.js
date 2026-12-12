@@ -445,6 +445,9 @@ async function closePeriod(period, user) {
     if (Number(t.dr) !== Number(t.cr)) throw new DbError(409, `${period} 借貸不平衡（借 ${t.dr}／貸 ${t.cr}）`);
     await client.query('INSERT INTO gl_period (period, dr_total, cr_total, closed_by) VALUES ($1, $2, $3, $4)',
       [period, t.dr, t.cr, user || '']);
+    if ((await client.query("SELECT to_regclass('public.gl_period_log') IS NOT NULL AS ok")).rows[0].ok) {
+      await client.query(`INSERT INTO gl_period_log (period, action, user_code) VALUES ($1, '結帳', $2)`, [period, user || '']);
+    }
     return { period, dr_total: Number(t.dr), cr_total: Number(t.cr) };
   });
 }
@@ -1334,7 +1337,9 @@ async function reserveCreate(period, user) {
   return tx(async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('reserve_run'))");
     if ((await closedSet(client)).has(period)) throw new DbError(409, `${period} 已結帳，不能再開立（已結帳月份的差異會併入下一次提存）`);
-    if (await reserveRunOf(client, period)) throw new DbError(409, `${period} 已開立準備金傳票；要重算請先作廢（未過帳）或沖正（已過帳）該傳票`);
+    const old = await reserveRunOf(client, period);
+    if (old && old.voucher_no) throw new DbError(409, `${period} 已開立準備金傳票；要重算請先作廢（未過帳）或沖正（已過帳）該傳票`);
+    if (old) await client.query(`UPDATE reserve_run SET status = '作廢' WHERE id = $1`, [old.id]);   // 不需傳票的紀錄（金額 0）直接重算
     const { rows: [later] } = await client.query(`SELECT period FROM reserve_run WHERE status = '有效' AND period > $1 LIMIT 1`, [period]);
     if (later) throw new DbError(409, `已開立 ${later.period} 的準備金傳票，不能再開之前月份`);
     const c = await reserveCompute(client, period);
@@ -1373,7 +1378,6 @@ async function reserveCreate(period, user) {
       lines.push({ account_code: spr > 0 ? exp : liab, dr: Math.abs(spr), cr: 0, ipolicy1: 'CC', memo: spr > 0 ? '提存強制險特別準備' : '收回強制險特別準備' });
       lines.push({ account_code: spr > 0 ? liab : exp, dr: 0, cr: Math.abs(spr), ipolicy1: 'CC', memo: '特別準備淨變動－強制汽車責任保險' });
     }
-    if (!lines.length) throw new DbError(409, `${period} 沒有需要提存或收回的準備金`);
     lines.forEach((l, i) => { l.line_no = i + 1; });
     const total = lines.reduce((t, l) => t + l.dr, 0);
     const { rows: [run] } = await client.query(
@@ -1382,6 +1386,7 @@ async function reserveCreate(period, user) {
       [period, c.asof, JSON.stringify(c.lines.map(({ prefix, label, policies, premium, upr, prev_upr, earned, os, ibnr, prev_os, prev_ibnr }) =>
         ({ prefix, label, policies, premium, upr, prev_upr, earned, os, ibnr, prev_os, prev_ibnr }))),
         c.upr_total, c.prev_total, c.spr.upr_pure, c.spr.written, c.spr.earned, c.spr.claims, spr, c.spr.balance, user || '']);
+    if (!lines.length) return { voucher_no: null, period, upr_total: 0, prev_total: 0, spr_change: 0, lines: 0 };   // 沒有準備金：只留紀錄，月結可通過
     const no = await nextVoucherNo(client, c.asof);
     await client.query(
       `INSERT INTO gl_voucher (voucher_no, vdate, vtype, vkind, summary, total_dr, total_cr, doc_count, created_by)
@@ -1956,6 +1961,183 @@ async function riStmtSettle(id, date, user) {
   });
 }
 
+// ═════════ 會計科目、人工傳票、取消結帳、財務報表（v1.9）═════════
+const CATS = ['資產', '負債', '權益', '收入', '費用'];
+async function listAccounts() {
+  const rows = await q(
+    `SELECT a.code, a.name, a.category, a.dc, a.active, a.fs_line, a.ctrl, a.note,
+            (SELECT count(*)::int FROM gl_voucher_line l WHERE l.account_code = a.code) AS used
+       FROM gl_accounts a ORDER BY a.code`);
+  return rows.map(trimRow);
+}
+async function saveAccount(a) {
+  return tx(async (client) => {
+    const code = String(a.code || '').trim();
+    if (!/^\d{4}$/.test(code)) throw new DbError(400, '科目代號為 4 碼數字');
+    const name = String(a.name || '').trim();
+    if (!name) throw new DbError(400, '請輸入科目名稱');
+    if (!CATS.includes(a.category)) throw new DbError(400, '類別錯誤');
+    if (!['D', 'C'].includes(a.dc)) throw new DbError(400, '借貸方向錯誤');
+    const { rows: [old] } = await client.query('SELECT category, dc FROM gl_accounts WHERE code = $1', [code]);
+    if (old) {
+      const { rows: [u] } = await client.query('SELECT count(*)::int AS n FROM gl_voucher_line WHERE account_code = $1', [code]);
+      if (u.n && (old.category.trim() !== a.category || old.dc !== a.dc)) throw new DbError(409, `科目 ${code} 已有 ${u.n} 筆分錄，不能改類別或借貸方向`);
+      await client.query('UPDATE gl_accounts SET name = $2, category = $3, dc = $4, fs_line = $5, active = $6, note = $7 WHERE code = $1',
+        [code, name.slice(0, 60), a.category, a.dc, String(a.fs_line || '').trim().slice(0, 30), a.active !== false, String(a.note || '').slice(0, 100)]);
+    } else {
+      await client.query('INSERT INTO gl_accounts (code, name, category, dc, fs_line, active, note) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [code, name.slice(0, 60), a.category, a.dc, String(a.fs_line || '').trim().slice(0, 30), a.active !== false, String(a.note || '').slice(0, 100)]);
+    }
+    return { code, created: !old };
+  });
+}
+
+/** 人工傳票（MANUAL）／開帳傳票（OPEN）：新增或修改（限已開立） */
+async function saveManual(v, user) {
+  const opening = !!v.opening;
+  const vdate = v.vdate;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(vdate || ''))) throw new DbError(400, '請輸入傳票日期');
+  const vkind = opening ? '轉帳傳票' : String(v.vkind || '轉帳傳票');
+  if (!['收入傳票', '支出傳票', '轉帳傳票'].includes(vkind)) throw new DbError(400, '傳票種類錯誤');
+  const summary = String(v.summary || '').trim();
+  if (!summary) throw new DbError(400, '請輸入摘要');
+  const lines = (v.lines || []).map((l) => ({ account_code: String(l.account_code || '').trim(), dr: Number(l.dr) || 0, cr: Number(l.cr) || 0,
+    ipolicy1: String(l.ipolicy1 || '').trim().slice(0, 20), memo: String(l.memo || '').trim().slice(0, 100) })).filter((l) => l.account_code || l.dr || l.cr);
+  if (lines.length < 2) throw new DbError(400, '至少要兩行分錄');
+  lines.forEach((l, i) => {
+    if (!l.account_code) throw new DbError(400, `第 ${i + 1} 行沒有科目`);
+    if (!Number.isInteger(l.dr) || !Number.isInteger(l.cr) || l.dr < 0 || l.cr < 0) throw new DbError(400, `第 ${i + 1} 行金額要是 0 以上的整數`);
+    if ((l.dr > 0) === (l.cr > 0)) throw new DbError(400, `第 ${i + 1} 行借方、貸方要填一邊`);
+  });
+  const dr = lines.reduce((t, l) => t + l.dr, 0), cr = lines.reduce((t, l) => t + l.cr, 0);
+  if (dr !== cr) throw new DbError(400, `借貸不平衡（借 ${dr}／貸 ${cr}）`);
+  return tx(async (client) => {
+    await assertOpen(client, vdate, opening ? '開帳傳票' : '人工傳票');
+    const codes = [...new Set(lines.map((l) => l.account_code))];
+    const { rows: accs } = await client.query('SELECT code, name, active, ctrl FROM gl_accounts WHERE code = ANY($1)', [codes]);
+    for (const c of codes) {
+      const a = accs.find((x) => x.code.trim() === c);
+      if (!a) throw new DbError(400, `科目 ${c} 不存在`);
+      if (!a.active) throw new DbError(400, `科目 ${c} ${a.name.trim()} 已停用`);
+      if (a.ctrl && !opening) throw new DbError(400, `科目 ${c} ${a.name.trim()} 為系統控制科目（由業務作業自動入帳），人工傳票不能使用`);
+    }
+    const vtype = opening ? 'OPEN' : 'MANUAL';
+    let no = v.voucher_no ? String(v.voucher_no).trim() : '';
+    if (no) {
+      const { rows: [h] } = await client.query('SELECT vdate, vtype, status FROM gl_voucher WHERE voucher_no = $1 FOR UPDATE', [no]);
+      if (!h) throw new DbError(404, '找不到傳票');
+      if (!['MANUAL', 'OPEN'].includes(h.vtype.trim())) throw new DbError(409, '只能修改人工傳票');
+      if (h.status.trim() !== '已開立') throw new DbError(409, `傳票${h.status.trim()}，不能修改`);
+      await assertOpen(client, String(h.vdate).slice(0, 10), '修改人工傳票');
+      if (String(h.vdate).slice(0, 7) !== vdate.slice(0, 7)) throw new DbError(400, '傳票號碼依日期編號，不能改到其他月份；請作廢後重開');
+      await client.query('DELETE FROM gl_voucher_line WHERE voucher_no = $1', [no]);
+      await client.query('UPDATE gl_voucher SET vdate = $2, vtype = $3, vkind = $4, summary = $5, total_dr = $6, total_cr = $6, doc_count = $7 WHERE voucher_no = $1',
+        [no, vdate, vtype, vkind, summary.slice(0, 100), dr, Number(v.doc_count) || 0]);
+      for (const [i, l] of lines.entries()) {
+        await client.query('INSERT INTO gl_voucher_line (voucher_no, line_no, account_code, dr, cr, ipolicy1, memo) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+          [no, i + 1, l.account_code, l.dr, l.cr, l.ipolicy1, l.memo]);
+      }
+    } else {
+      no = await insertVoucher(client, { vdate, vtype, vkind, summary, lines, user, docs: Number(v.doc_count) || 0 });
+    }
+    return { voucher_no: no, total: dr };
+  });
+}
+async function listManual(from, to) {
+  const rows = await q(
+    `SELECT voucher_no, vdate, vtype, vkind, summary, total_dr, status, created_by FROM gl_voucher
+      WHERE vtype IN ('MANUAL', 'OPEN') AND vdate BETWEEN $1 AND $2 ORDER BY voucher_no DESC LIMIT 300`, [from, to]);
+  return rows.map((r) => ({ ...trimRow(r), total_dr: Number(r.total_dr) }));
+}
+
+/** 取消結帳：只能取消最後一個已結帳月份 */
+async function reopenPeriod(period, reason, user) {
+  if (!String(reason || '').trim()) throw new DbError(400, '請輸入取消結帳原因');
+  return tx(async (client) => {
+    const { rows: [last] } = await client.query('SELECT max(period) AS p FROM gl_period');
+    if (!last.p) throw new DbError(409, '沒有已結帳的月份');
+    if (last.p.trim() !== period) throw new DbError(409, `只能取消最後一個結帳月份（${last.p.trim()}）`);
+    await client.query('DELETE FROM gl_period WHERE period = $1', [period]);
+    await client.query(`INSERT INTO gl_period_log (period, action, reason, user_code) VALUES ($1, '取消結帳', $2, $3)`, [period, String(reason).slice(0, 100), user || '']);
+    return { period };
+  });
+}
+async function periodLog() {
+  if (!(await q("SELECT to_regclass('public.gl_period_log') IS NOT NULL AS ok"))[0].ok) return [];
+  return (await q('SELECT period, action, reason, user_code, at FROM gl_period_log ORDER BY id DESC LIMIT 50')).map(trimRow);
+}
+
+// 財報項目順序（傳統制）
+const FS = {
+  asset: ['現金及約當現金', '應收款項', '預付款項', '本期所得稅資產', '投資', '再保險合約資產', '不動產及設備', '使用權資產', '無形資產', '遞延所得稅資產', '其他資產'],
+  liability: ['應付款項', '本期所得稅負債', '保險負債', '租賃負債', '遞延所得稅負債', '其他負債'],
+  equity: ['股本', '資本公積', '保留盈餘', '其他權益'],
+  revenue: ['保費收入', '再保費收入', '攤回再保賠款', '收回各項責任準備', '佣金及手續費收入', '利息收入', '金融資產評價利益', '處分投資利益', '兌換利益', '其他營業收入'],
+  expense: ['再保費支出', '佣金及手續費支出', '保險賠款', '再保賠款', '提存各項責任準備', '業務、總務及管理費用', '金融資產評價損失', '處分投資損失', '兌換損失', '其他營業支出'],
+};
+
+/** 資產負債表（月底）、綜合損益表（當月、本年累計）；只含已過帳 */
+async function financialStatements(period) {
+  if (!/^\d{4}-\d{2}$/.test(period)) throw new DbError(400, '月份格式為 YYYY-MM');
+  const asof = U.monthEnd(period);
+  const ys = `${period.slice(0, 4)}-01-01`;
+  const ms = `${period}-01`;
+  const rows = await q(
+    `SELECT a.code, a.name, a.category, a.fs_line,
+            COALESCE(SUM(l.dr - l.cr) FILTER (WHERE v.vdate <= $1), 0)::bigint AS bal,
+            COALESCE(SUM(l.dr - l.cr) FILTER (WHERE v.vdate < $2), 0)::bigint AS prior,
+            COALESCE(SUM(l.dr - l.cr) FILTER (WHERE v.vdate BETWEEN $2 AND $1), 0)::bigint AS ytd,
+            COALESCE(SUM(l.dr - l.cr) FILTER (WHERE v.vdate BETWEEN $3 AND $1), 0)::bigint AS mon
+       FROM gl_accounts a
+       LEFT JOIN gl_voucher_line l ON l.account_code = a.code
+       LEFT JOIN gl_voucher v ON v.voucher_no = l.voucher_no AND v.status = ANY($4)
+      GROUP BY a.code, a.name, a.category, a.fs_line ORDER BY a.code`, [asof, ys, ms, POSTED]);
+  const acc = rows.map((r) => ({ code: r.code.trim(), name: r.name.trim(), category: r.category.trim(), fs_line: (r.fs_line || '').trim(),
+    bal: Number(r.bal), prior: Number(r.prior), ytd: Number(r.ytd), mon: Number(r.mon) }));
+  const credit = (c) => ['負債', '權益', '收入'].includes(c);
+  const group = (cat, order, key, fallback) => {
+    const list = acc.filter((a) => a.category === cat);
+    const lines = [];
+    const names = [...order, ...new Set(list.map((a) => a.fs_line || fallback).filter((n) => !order.includes(n)))];
+    for (const n of names) {
+      const items = list.filter((a) => (a.fs_line || fallback) === n)
+        .map((a) => ({ code: a.code, name: a.name, amount: (credit(cat) ? -1 : 1) * a[key] })).filter((x) => x.amount);
+      lines.push({ line: n, amount: items.reduce((t, x) => t + x.amount, 0), accounts: items });
+    }
+    return lines;
+  };
+  const pl = (key) => {
+    const rev = group('收入', [...FS.revenue, '營業外收入'], key, '其他營業收入');
+    const exp = group('費用', [...FS.expense, '營業外支出', '所得稅費用'], key, '其他營業支出');
+    const pick = (arr, names) => arr.filter((x) => names.includes(x.line));
+    const sum = (arr) => arr.reduce((t, x) => t + x.amount, 0);
+    const opRev = rev.filter((x) => x.line !== '營業外收入');
+    const opExp = exp.filter((x) => !['營業外支出', '所得稅費用'].includes(x.line));
+    const operating = sum(opRev) - sum(opExp);
+    const nonOp = sum(pick(rev, ['營業外收入'])) - sum(pick(exp, ['營業外支出']));
+    const tax = sum(pick(exp, ['所得稅費用']));
+    return { revenue: opRev, expense: opExp, revenue_total: sum(opRev), expense_total: sum(opExp), operating,
+      non_operating: { income: sum(pick(rev, ['營業外收入'])), expense: sum(pick(exp, ['營業外支出'])), net: nonOp },
+      pretax: operating + nonOp, tax, net: operating + nonOp - tax };
+  };
+  const assets = group('資產', FS.asset, 'bal', '其他資產');
+  const liabilities = group('負債', FS.liability, 'bal', '其他負債');
+  const equity = group('權益', FS.equity, 'bal', '其他權益');
+  const profitAcc = acc.filter((a) => ['收入', '費用'].includes(a.category));
+  const priorPL = -profitAcc.reduce((t, a) => t + a.prior, 0);   // 以前年度損益（尚未年度結帳結轉）
+  const ytdPL = -profitAcc.reduce((t, a) => t + a.ytd, 0);
+  const re = equity.find((x) => x.line === '保留盈餘');
+  if (priorPL) re.accounts.push({ code: '', name: '以前年度損益（尚未結轉）', amount: priorPL });
+  if (ytdPL) re.accounts.push({ code: '', name: '本期損益', amount: ytdPL });
+  re.amount += priorPL + ytdPL;
+  const tot = (arr) => arr.reduce((t, x) => t + x.amount, 0);
+  const A = tot(assets), L = tot(liabilities), E = tot(equity);
+  const [{ n }] = await q(`SELECT count(*)::int AS n FROM gl_voucher WHERE status = '已開立' AND vdate <= $1`, [asof]);
+  return { period, asof, ys, unposted: n, closed: (await closedSet()).has(period),
+    balance_sheet: { assets, liabilities, equity, total_assets: A, total_liabilities: L, total_equity: E, balanced: A === L + E },
+    income: { month: pl('mon'), ytd: pl('ytd') } };
+}
+
 module.exports = {
   DbError, getPool, taipeiToday, periodOf,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
@@ -1964,6 +2146,7 @@ module.exports = {
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
   reservePreview, reserveCreate,
   vatPreview, vatCreate, vatPay, listVatRuns,
+  listAccounts, saveAccount, saveManual, listManual, reopenPeriod, periodLog, financialStatements,
   riPreview, riCreate, listReinsurers, saveReinsurer, listTreaties, saveTreaty, deleteTreaty,
   riStmtPreview, riStmtCreate, listRiStmts, getRiStmt, riStmtVoid, riStmtSettle,
   listRefundable, createRefund, cancelRefund, listRefunds,

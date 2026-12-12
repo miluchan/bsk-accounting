@@ -119,3 +119,8 @@ tr.sum td { background: #f3f6fb; }
 .tag.未結 { background: #fff3cd; color: #7a5b00; }
 .tag.已結清 { background: #dcefdc; color: var(--ok); }
 .tag.作廢 { background: #eee; color: #888; text-decoration: line-through; }
+.fs-grid { display: grid; grid-template-columns: 1fr 1.3fr; gap: 20px; align-items: start; }
+@media (max-width: 1000px) { .fs-grid { grid-template-columns: 1fr; } }
+table.fs tr.grp td { background: #f7f3ee; }
+table.fs tr.dtl td { color: #666; border-top: none; }
+tr.muted td { color: #aaa; }

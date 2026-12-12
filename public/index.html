@@ -27,8 +27,11 @@
   <button role="tab" data-tab="ri">再保</button>
   <button role="tab" data-tab="ristmt">再保帳單</button>
   <button role="tab" data-tab="vat">營業稅</button>
+  <button role="tab" data-tab="manual">人工傳票</button>
   <button role="tab" data-tab="close">月結</button>
   <button role="tab" data-tab="trial">科目餘額表</button>
+  <button role="tab" data-tab="fs">財務報表</button>
+  <button role="tab" data-tab="coa">科目表</button>
   <button role="tab" data-tab="sub">子帳</button>
   <button role="tab" data-tab="query">帳務查詢</button>
 </nav>
@@ -222,9 +225,56 @@
     <div class="bar">
       <label>月份 <input id="pMonth" class="d5" maxlength="5" inputmode="numeric" placeholder="11512"></label>
       <button type="button" id="btnClose" class="primary">月結</button>
-      <span class="hint">條件：該月傳票全部過帳、沒有待開立帳款、前面月份已結帳、借貸平衡。結帳後不可解鎖，更正一律開下月沖正傳票。</span>
+      <span class="hint">條件：該月傳票全部過帳、沒有待開立帳款、前面月份已結帳、借貸平衡。結帳後原則上不再更動，更正開下月沖正傳票；確有必要（例如補登開業股款）可「取消結帳」最後一個結帳月份，需填原因並留紀錄。</span>
     </div>
     <div id="pOut"></div>
+    <h3 class="sec">結帳紀錄</h3>
+    <div id="pLog"></div>
+  </section>
+
+  <!-- 人工傳票 -->
+  <section id="tab-manual" class="panel hidden">
+    <div class="bar">
+      <label>日期 <input id="mDate" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>種類 <select id="mKind"><option>轉帳傳票</option><option>收入傳票</option><option>支出傳票</option></select></label>
+      <label><input type="checkbox" id="mOpen"> 開帳傳票</label>
+      <label>摘要 <input id="mSummary" maxlength="100" style="width:260px"></label>
+      <label>附件 <input id="mDocs" type="number" min="0" style="width:60px" value="0"></label>
+      <span id="mEditing" class="hint"></span>
+    </div>
+    <div class="wrap"><table class="t" id="mGrid"><thead><tr><th style="width:36px">#</th><th>科目</th><th class="n" style="width:150px">借方</th><th class="n" style="width:150px">貸方</th><th style="width:130px">子目</th><th>說明</th><th style="width:40px"></th></tr></thead>
+      <tbody></tbody><tfoot><tr><td></td><td><button type="button" id="mAdd" class="small">＋ 新增一行</button> <button type="button" id="mTplCap" class="small">範本：股款入帳</button></td>
+      <td class="n" id="mDr">0</td><td class="n" id="mCr">0</td><td colspan="3" id="mDiff"></td></tr></tfoot></table></div>
+    <datalist id="acctList"></datalist>
+    <div class="bar"><button type="button" id="mSave" class="primary">儲存傳票</button><button type="button" id="mNew">清空重填</button></div>
+    <p class="hint">人工傳票用於費用、資產購置、股款、投資、所得稅等業務系統以外的帳務；儲存後為「已開立」，可修改，到「傳票管理」過帳後才進財報。應收保費、應付賠款／佣金／再保往來、準備金、營業稅等系統控制科目由各作業自動入帳，人工傳票不能使用（開帳傳票除外）。將來可加「製單 → 覆核 → 過帳」分權。</p>
+    <h3 class="sec">人工傳票清單 <small class="hint">近三個月</small></h3>
+    <div id="mList"></div>
+  </section>
+
+  <!-- 科目表 -->
+  <section id="tab-coa" class="panel hidden">
+    <div class="bar">
+      <label>類別 <select id="cCat"><option value="">全部</option><option>資產</option><option>負債</option><option>權益</option><option>收入</option><option>費用</option></select></label>
+      <label>搜尋 <input id="cQ" style="width:160px" placeholder="代號或名稱"></label>
+      <button type="button" id="cNew" class="primary">新增科目</button>
+      <button type="button" id="cCsv">匯出</button>
+    </div>
+    <p class="hint">科目代號 4 碼：1 資產、2 負債、3 權益、4 收入、5 營業成本／支出、6 業務、總務及管理費用、7 營業外收支、8 所得稅。「財報項目」決定科目出現在資產負債表、綜合損益表的哪一行（傳統制，依產物保險業財報格式）。已有分錄的科目不能改類別或借貸方向；不用的科目改為停用。</p>
+    <div id="cOut"></div>
+  </section>
+
+  <!-- 財務報表 -->
+  <section id="tab-fs" class="panel hidden">
+    <div class="bar">
+      <label>月份 <input id="fMonth" class="d5" maxlength="5" inputmode="numeric"></label>
+      <button type="button" id="btnFs" class="primary">產生報表</button>
+      <label><input type="checkbox" id="fDetail"> 顯示科目明細</label>
+      <button type="button" id="btnFsPrint">列印</button>
+      <button type="button" id="btnFsCsv">匯出</button>
+    </div>
+    <p class="hint">傳統制管理報表（非 IFRS 17）：資產負債表為月底餘額，綜合損益表為當月與本年累計；只含已過帳傳票。尚未年度結帳時，以前年度損益、本期損益列在保留盈餘下。</p>
+    <div id="fOut"></div>
   </section>
 
   <!-- 科目餘額表 -->

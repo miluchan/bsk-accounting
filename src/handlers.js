@@ -244,6 +244,13 @@ const handlers = {
           return ok(await db.createRefund(f, user.c));
         }
         case 'reservecreate': return ok(await db.reserveCreate(period(body.period), user.c));
+        case 'accountsave': return ok(await db.saveAccount(body || {}));
+        case 'manualsave': {
+          const d = isoDate(body.vdate);
+          if (!d) throw new HttpError(400, '傳票日期格式錯誤（民國 7 碼）');
+          return ok(await db.saveManual({ ...body, vdate: d }, user.c));
+        }
+        case 'reopen': return ok(await db.reopenPeriod(period(body.period), body.reason, user.c));
         case 'ricreate': return ok(await db.riCreate(period(body.period), user.c));
         case 'risave': return ok(await db.saveReinsurer(body || {}));
         case 'treatysave': {
@@ -355,6 +362,14 @@ const handlers = {
       }
       case 'brokers': return ok(await db.listBrokers());
       case 'reserve': return ok(await db.reservePreview(period(query.period)));
+      case 'accounts': return ok(await db.listAccounts());
+      case 'manuals': {
+        const from = isoDate(query.from), to = isoDate(query.to);
+        if (!from || !to) throw new HttpError(400, '請輸入日期區間（民國 7 碼）');
+        return ok(await db.listManual(from, to));
+      }
+      case 'periodlog': return ok(await db.periodLog());
+      case 'fs': return ok(await db.financialStatements(period(query.period)));
       case 'ri': return ok(await db.riPreview(period(query.period)));
       case 'reinsurers': return ok(await db.listReinsurers());
       case 'treaties': return ok(await db.listTreaties());

@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -59,6 +59,8 @@
     if (b.dataset.tab === 'close') loadPeriods();
     if (b.dataset.tab === 'ri' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiMaster(); }
     if (b.dataset.tab === 'ristmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiStmts(); }
+    if (b.dataset.tab === 'manual' && !b.dataset.loaded) { b.dataset.loaded = '1'; initManual(); }
+    if (b.dataset.tab === 'coa') loadCoa();
     if (b.dataset.tab === 'vat' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadVatList(); }
     if (b.dataset.tab === 'refund' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRefundable().catch((e) => toast(e.message, true)); loadRefunds().catch((e) => toast(e.message, true)); }
     if (b.dataset.tab === 'broker') loadBrokers().catch((e) => toast(e.message, true));
@@ -774,7 +776,7 @@
     if (!rsData || rsData.period !== (/^\d{5}$/.test($('rsMonth').value.trim()) ? `${Number($('rsMonth').value.slice(0, 3)) + 1911}-${$('rsMonth').value.slice(3)}` : '')) await calcReserve();
     if (!confirm(`開立 ${$('rsMonth').value} 準備金傳票（日期 ${rocShow(rsData.asof)}）？\n未滿期保費準備：收回 ${num(rsData.prev_total)}、提存 ${num(rsData.upr_total)}\n賠款準備：收回 ${num(rsData.prev_os_total)}、提存 ${num(rsData.os_total)}\n強制險特別準備 ${num(rsData.spr.change)}`)) return;
     const r = await post({ op: 'reservecreate', period: $('rsMonth').value.trim() });
-    toast(`已開立準備金傳票 ${r.voucher_no}，請到「傳票管理」過帳`);
+    toast(r.voucher_no ? `已開立準備金傳票 ${r.voucher_no}，請到「傳票管理」過帳` : '本月沒有需要提存或收回的準備金，已記錄（月結可通過）');
     await calcReserve();
   });
   $('btnRsCsv').onclick = () => {
@@ -949,6 +951,203 @@
     });
   });
 
+  // ═════════ 人工傳票 ═════════
+  let accts = [];
+  async function loadAccts() {
+    accts = await get('accounts');
+    $('acctList').innerHTML = accts.filter((a) => a.active).map((a) => `<option value="${esc(a.code)} ${esc(a.name)}">`).join('');
+  }
+  const acctCode = (v) => String(v || '').trim().split(/\s+/)[0];
+  function mRow(l = {}) {
+    const tr = document.createElement('tr');
+    const a = accts.find((x) => x.code === l.account_code);
+    tr.innerHTML = `<td class="n mNo"></td><td><input class="mAcc" list="acctList" style="width:100%" value="${a ? esc(`${a.code} ${a.name}`) : esc(l.account_code || '')}"></td>
+      <td><input class="mDr n" inputmode="numeric" style="width:100%;text-align:right" value="${l.dr ? l.dr : ''}"></td>
+      <td><input class="mCr n" inputmode="numeric" style="width:100%;text-align:right" value="${l.cr ? l.cr : ''}"></td>
+      <td><input class="mRef" maxlength="20" style="width:100%" value="${esc(l.ipolicy1 || '')}"></td>
+      <td><input class="mMemo" maxlength="100" style="width:100%" value="${esc(l.memo || '')}"></td>
+      <td><button type="button" class="small mDel" aria-label="刪除這一行">✕</button></td>`;
+    $('mGrid').tBodies[0].appendChild(tr);
+    mSum();
+  }
+  const amt = (v) => Number(String(v || '').replace(/,/g, '')) || 0;
+  function mSum() {
+    const rows = [...$('mGrid').tBodies[0].rows];
+    rows.forEach((r, i) => { r.querySelector('.mNo').textContent = i + 1; });
+    const dr = rows.reduce((t, r) => t + amt(r.querySelector('.mDr').value), 0);
+    const cr = rows.reduce((t, r) => t + amt(r.querySelector('.mCr').value), 0);
+    $('mDr').textContent = num(dr); $('mCr').textContent = num(cr);
+    $('mDiff').innerHTML = dr === cr ? (dr ? '<span class="ok">借貸平衡</span>' : '') : `<span class="bad">差額 ${num(dr - cr)}</span>`;
+  }
+  let mEditNo = '';
+  function mReset(v) {
+    mEditNo = v ? v.voucher_no : '';
+    $('mEditing').textContent = v ? `修改 ${v.voucher_no}` : '';
+    $('mDate').value = v ? roc(String(v.vdate).slice(0, 10)) : roc(today);
+    $('mKind').value = v ? v.vkind : '轉帳傳票';
+    $('mOpen').checked = v ? v.vtype === 'OPEN' : false;
+    $('mSummary').value = v ? v.summary : '';
+    $('mDocs').value = v ? v.doc_count : 0;
+    $('mGrid').tBodies[0].innerHTML = '';
+    (v ? v.lines.map((l) => ({ ...l, dr: Number(l.dr), cr: Number(l.cr) })) : [{}, {}]).forEach(mRow);
+  }
+  async function loadManualList() {
+    const d = new Date(Date.parse(today) - 92 * 86400000).toISOString().slice(0, 10);
+    const rs = await get('manuals', { from: roc(d), to: roc(today.slice(0, 4) + '-12-31') });
+    $('mList').innerHTML = rs.length ? `<div class="wrap"><table class="t"><thead><tr><th>傳票號碼</th><th>日期</th><th>類別</th><th>種類</th><th>摘要</th><th class="n">金額</th><th>狀態</th><th>製單</th><th></th></tr></thead><tbody>
+      ${rs.map((v) => `<tr><td class="mono"><a href="#" class="mView" data-no="${esc(v.voucher_no)}">${esc(v.voucher_no)}</a></td><td>${rocShow(v.vdate)}</td><td>${v.vtype === 'OPEN' ? '開帳' : '人工'}</td>
+        <td>${esc(v.vkind)}</td><td>${esc(v.summary)}</td><td class="n money">${num(v.total_dr)}</td><td>${tag(v.status)}</td><td>${esc(v.created_by)}</td>
+        <td>${v.status === '已開立' ? `<button type="button" class="small mEdit" data-no="${esc(v.voucher_no)}">修改</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>` : empty('尚無人工傳票');
+  }
+  async function initManual() {
+    await loadAccts();
+    mReset(null);
+    await loadManualList();
+  }
+  $('mGrid').addEventListener('input', mSum);
+  $('mGrid').addEventListener('click', (e) => {
+    if (e.target.classList.contains('mDel')) { e.target.closest('tr').remove(); mSum(); }
+  });
+  $('mAdd').onclick = () => mRow();
+  $('mNew').onclick = () => mReset(null);
+  $('mTplCap').onclick = () => {
+    $('mKind').value = '收入傳票'; $('mOpen').checked = false;
+    if (!$('mSummary').value) $('mSummary').value = '股東繳納股款（現金增資／設立）';
+    $('mGrid').tBodies[0].innerHTML = '';
+    mRow({ account_code: '1113', memo: '股款存入' }); mRow({ account_code: '3101', memo: '普通股股本' });
+  };
+  $('mSave').onclick = (e) => busy(e.target, async () => {
+    const lines = [...$('mGrid').tBodies[0].rows].map((r) => ({ account_code: acctCode(r.querySelector('.mAcc').value), dr: amt(r.querySelector('.mDr').value),
+      cr: amt(r.querySelector('.mCr').value), ipolicy1: r.querySelector('.mRef').value, memo: r.querySelector('.mMemo').value }));
+    const r = await post({ op: 'manualsave', voucher_no: mEditNo || undefined, vdate: $('mDate').value.trim(), vkind: $('mKind').value, opening: $('mOpen').checked,
+      summary: $('mSummary').value, doc_count: Number($('mDocs').value) || 0, lines });
+    toast(`${mEditNo ? '已修改' : '已開立'}傳票 ${r.voucher_no}，請到「傳票管理」過帳`);
+    mReset(null); await loadManualList();
+  });
+  $('mList').addEventListener('click', (e) => {
+    const b = e.target;
+    if (b.classList.contains('mView')) { e.preventDefault(); openVoucher(b.dataset.no); }
+    if (b.classList.contains('mEdit')) busy(b, async () => { mReset(await get('voucher', { no: b.dataset.no })); window.scrollTo(0, 0); });
+  });
+
+  // ═════════ 科目表 ═════════
+  let coa = [];
+  async function loadCoa() {
+    try { coa = await get('accounts'); renderCoa(); } catch (e) { $('cOut').innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+  }
+  function renderCoa() {
+    const cat = $('cCat').value, qq = $('cQ').value.trim();
+    const rows = coa.filter((a) => (!cat || a.category === cat) && (!qq || a.code.includes(qq) || a.name.includes(qq)));
+    $('cOut').innerHTML = `<div class="wrap"><table class="t"><thead><tr><th>代號</th><th>名稱</th><th>類別</th><th>借貸</th><th>財報項目</th><th>控制</th><th class="n">分錄數</th><th>狀態</th><th>說明</th><th></th></tr></thead><tbody>
+      ${rows.map((a) => `<tr class="${a.active ? '' : 'muted'}"><td class="mono">${esc(a.code)}</td><td>${esc(a.name)}</td><td>${esc(a.category)}</td><td>${a.dc === 'D' ? '借' : '貸'}</td>
+        <td>${esc(a.fs_line)}</td><td>${a.ctrl ? '系統' : ''}</td><td class="n">${num(a.used)}</td><td style="white-space:nowrap">${a.active ? '使用中' : '停用'}</td><td><small>${esc(a.note)}</small></td>
+        <td><button type="button" class="small cEdit" data-c="${esc(a.code)}">修改</button></td></tr>`).join('')}
+      </tbody></table></div><p class="hint">共 ${rows.length} 個科目</p>`;
+  }
+  const FS_LINES = { 資產: ['現金及約當現金', '應收款項', '預付款項', '本期所得稅資產', '投資', '再保險合約資產', '不動產及設備', '使用權資產', '無形資產', '遞延所得稅資產', '其他資產'],
+    負債: ['應付款項', '本期所得稅負債', '保險負債', '租賃負債', '遞延所得稅負債', '其他負債'], 權益: ['股本', '資本公積', '保留盈餘', '其他權益'],
+    收入: ['保費收入', '再保費收入', '攤回再保賠款', '收回各項責任準備', '佣金及手續費收入', '利息收入', '金融資產評價利益', '處分投資利益', '兌換利益', '其他營業收入', '營業外收入'],
+    費用: ['再保費支出', '佣金及手續費支出', '保險賠款', '再保賠款', '提存各項責任準備', '業務、總務及管理費用', '金融資產評價損失', '處分投資損失', '兌換損失', '其他營業支出', '營業外支出', '所得稅費用'] };
+  function coaForm(a) {
+    const isNew = !a;
+    a = a || { code: '', name: '', category: '費用', dc: 'D', fs_line: '業務、總務及管理費用', active: true, note: '', used: 0 };
+    const opts = (cat, sel) => FS_LINES[cat].map((x) => `<option${x === sel ? ' selected' : ''}>${x}</option>`).join('');
+    modal(isNew ? '新增會計科目' : `修改會計科目 ${a.code}`, `<div class="form">
+      <label class="r" for="caCode">代號</label><input id="caCode" maxlength="4" inputmode="numeric" value="${esc(a.code)}"${isNew ? '' : ' disabled'}>
+      <label class="r" for="caName">名稱</label><input id="caName" maxlength="60" value="${esc(a.name)}">
+      <label class="r" for="caCat">類別</label><select id="caCat"${a.used ? ' disabled' : ''}>${Object.keys(FS_LINES).map((c) => `<option${c === a.category ? ' selected' : ''}>${c}</option>`).join('')}</select>
+      <label class="r" for="caDc">借貸方向</label><select id="caDc"${a.used ? ' disabled' : ''}><option value="D"${a.dc === 'D' ? ' selected' : ''}>借方</option><option value="C"${a.dc === 'C' ? ' selected' : ''}>貸方（含備抵科目，如累計折舊）</option></select>
+      <label class="r" for="caFs">財報項目</label><select id="caFs">${opts(a.category, a.fs_line)}</select>
+      <label class="r" for="caNote">說明</label><input id="caNote" maxlength="100" value="${esc(a.note)}">
+      <label class="r">狀態</label><label><input type="checkbox" id="caActive"${a.active ? ' checked' : ''}> 使用中</label>
+    </div>${a.ctrl ? '<p class="hint">系統控制科目：由業務作業自動入帳，人工傳票不能使用。</p>' : ''}
+    <div class="form-actions"><button type="button" id="caCancel">取消</button><button type="button" id="caSave" class="primary">儲存</button></div>`);
+    $('caCat').onchange = () => { $('caFs').innerHTML = opts($('caCat').value, ''); $('caDc').value = ['資產', '費用'].includes($('caCat').value) ? 'D' : 'C'; };
+    $('caCancel').onclick = () => $('modal').classList.add('hidden');
+    $('caSave').onclick = (e) => busy(e.target, async () => {
+      await post({ op: 'accountsave', code: $('caCode').value.trim(), name: $('caName').value, category: $('caCat').value, dc: $('caDc').value,
+        fs_line: $('caFs').value, note: $('caNote').value, active: $('caActive').checked });
+      $('modal').classList.add('hidden'); toast('科目已儲存'); await loadCoa(); accts = [];
+    });
+  }
+  $('cCat').onchange = renderCoa;
+  $('cQ').oninput = renderCoa;
+  $('cNew').onclick = () => coaForm(null);
+  $('cOut').addEventListener('click', (e) => { if (e.target.classList.contains('cEdit')) coaForm(coa.find((a) => a.code === e.target.dataset.c)); });
+  $('cCsv').onclick = () => csv('會計科目表.csv', [['代號', '名稱', '類別', '借貸', '財報項目', '系統控制', '狀態', '說明'],
+    ...coa.map((a) => [a.code, a.name, a.category, a.dc === 'D' ? '借' : '貸', a.fs_line, a.ctrl ? '是' : '', a.active ? '使用中' : '停用', a.note])]);
+
+  // ═════════ 財務報表 ═════════
+  $('fMonth').value = rocP(today.slice(0, 7));
+  let fsData = null;
+  function fsSection(title, lines, total, key, detail) {
+    const val = (x) => (key ? x[key] : x.amount);
+    return `<tr class="grp"><td colspan="${key ? 3 : 2}"><b>${title}</b></td></tr>
+      ${lines.map((x) => `<tr><td style="padding-left:20px">${esc(x.line)}</td>${key ? `<td class="n money">${num(x.m)}</td><td class="n money">${num(x.y)}</td>` : `<td class="n money">${num(x.amount)}</td>`}</tr>
+        ${detail ? x.accounts.map((a) => `<tr class="dtl"><td style="padding-left:40px"><small>${esc(a.code)} ${esc(a.name)}</small></td>${key ? `<td class="n"><small>${num(a.m)}</small></td><td class="n"><small>${num(a.y)}</small></td>` : `<td class="n"><small>${num(a.amount)}</small></td>`}</tr>`).join('') : ''}`).join('')}
+      <tr class="sum"><td><b>${title}合計</b></td>${key ? `<td class="n"><b>${num(total[0])}</b></td><td class="n"><b>${num(total[1])}</b></td>` : `<td class="n"><b>${num(total)}</b></td>`}</tr>`;
+  }
+  function mergeIS(m, y, part) {
+    return y[part].map((ly) => {
+      const lm = m[part].find((x) => x.line === ly.line) || { amount: 0, accounts: [] };
+      const codes = [...new Set([...lm.accounts, ...ly.accounts].map((a) => a.code + '|' + a.name))];
+      return { line: ly.line, m: lm.amount, y: ly.amount, accounts: codes.map((k) => { const [code, name] = k.split('|');
+        return { code, name, m: (lm.accounts.find((a) => a.code === code) || {}).amount || 0, y: (ly.accounts.find((a) => a.code === code) || {}).amount || 0 }; }) };
+    }).filter((x) => x.m || x.y);
+  }
+  function renderFs() {
+    const d = fsData, det = $('fDetail').checked, bs = d.balance_sheet, m = d.income.month, y = d.income.ytd;
+    const nz0 = (arr) => arr.filter((x) => x.amount || x.accounts.length);   // 只列有金額的項目
+    const row2 = (label, a, b, cls = 'sum') => `<tr class="${cls}"><td><b>${label}</b></td><td class="n"><b>${num(a)}</b></td><td class="n"><b>${num(b)}</b></td></tr>`;
+    $('fOut').innerHTML = `${d.unposted ? `<div class="msg err">截至 ${rocShow(d.asof)} 還有 ${d.unposted} 張傳票未過帳，未列入報表</div>` : ''}
+      <div id="fsPrint"><div class="fs-grid">
+      <div><h3 class="sec">資產負債表 <small class="hint">${rocShow(d.asof)}</small></h3>
+        <div class="wrap"><table class="t fs"><thead><tr><th>項目</th><th class="n">金額</th></tr></thead><tbody>
+        ${fsSection('資產', nz0(bs.assets), bs.total_assets, null, det)}
+        ${fsSection('負債', nz0(bs.liabilities), bs.total_liabilities, null, det)}
+        ${fsSection('權益', nz0(bs.equity), bs.total_equity, null, det)}
+        <tr class="sum"><td><b>負債及權益總計</b></td><td class="n"><b>${num(bs.total_liabilities + bs.total_equity)}</b></td></tr>
+        </tbody></table></div>
+        <p class="${bs.balanced ? 'ok' : 'bad'}">${bs.balanced ? '資產＝負債＋權益' : `不平衡，差額 ${num(bs.total_assets - bs.total_liabilities - bs.total_equity)}`}</p></div>
+      <div><h3 class="sec">綜合損益表 <small class="hint">${rocP(d.period)} 當月／${rocShow(d.ys)}～${rocShow(d.asof)} 累計</small></h3>
+        <div class="wrap"><table class="t fs"><thead><tr><th>項目</th><th class="n">當月</th><th class="n">本年累計</th></tr></thead><tbody>
+        ${fsSection('營業收入', mergeIS(m, y, 'revenue'), [m.revenue_total, y.revenue_total], 'm', det)}
+        ${fsSection('營業支出', mergeIS(m, y, 'expense'), [m.expense_total, y.expense_total], 'm', det)}
+        ${row2('營業利益（損失）', m.operating, y.operating)}
+        ${row2('營業外收入及支出', m.non_operating.net, y.non_operating.net, '')}
+        ${row2('稅前淨利（淨損）', m.pretax, y.pretax)}
+        ${row2('所得稅費用（利益）', m.tax, y.tax, '')}
+        ${row2('本期淨利（淨損）', m.net, y.net)}
+        ${row2('其他綜合損益', 0, 0, '')}
+        ${row2('本期綜合損益總額', m.net, y.net)}
+        </tbody></table></div></div></div></div>`;
+  }
+  $('btnFs').onclick = (e) => busy(e.target, async () => { fsData = await get('fs', { period: $('fMonth').value.trim() }); renderFs(); });
+  $('fDetail').onchange = () => { if (fsData) renderFs(); };
+  $('btnFsPrint').onclick = () => {
+    if (!fsData) return toast('請先產生報表', true);
+    const w = window.open('', '_blank');
+    w.document.write(`<html><head><meta charset="utf-8"><title>財務報表 ${rocP(fsData.period)}</title><link rel="stylesheet" href="/style.css"></head><body style="padding:16px">
+      <h2>藍天產物保險　財務報表（管理報表，傳統制）</h2>${$('fsPrint').innerHTML}<p class="hint">列印時間 ${new Date().toLocaleString('zh-TW')}</p></body></html>`);
+    w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
+  };
+  $('btnFsCsv').onclick = () => {
+    if (!fsData) return toast('請先產生報表', true);
+    const d = fsData, bs = d.balance_sheet, rows = [['報表', '區分', '項目', '科目', '當月', '本年累計／餘額']];
+    for (const [sec, arr] of [['資產', bs.assets], ['負債', bs.liabilities], ['權益', bs.equity]]) {
+      for (const x of arr) { rows.push(['資產負債表', sec, x.line, '', '', x.amount]); x.accounts.forEach((a) => rows.push(['資產負債表', sec, x.line, `${a.code} ${a.name}`, '', a.amount])); }
+    }
+    for (const part of ['revenue', 'expense']) {
+      for (const x of mergeIS(d.income.month, d.income.ytd, part)) {
+        rows.push(['綜合損益表', part === 'revenue' ? '營業收入' : '營業支出', x.line, '', x.m, x.y]);
+        x.accounts.forEach((a) => rows.push(['綜合損益表', part === 'revenue' ? '營業收入' : '營業支出', x.line, `${a.code} ${a.name}`, a.m, a.y]));
+      }
+    }
+    rows.push(['綜合損益表', '', '本期淨利（淨損）', '', d.income.month.net, d.income.ytd.net]);
+    csv(`財務報表_${rocP(d.period)}.csv`, rows);
+  };
+
   // ═════════ 營業稅 ═════════
   {
     const m = Number(today.slice(5, 7));
@@ -1042,17 +1241,30 @@
   async function loadPeriods() {
     try {
       const ps = await get('periods');
+      const lastClosed = ps.filter((p) => p.closed).map((p) => p.period).sort().pop();
       $('pOut').innerHTML = `<div class="wrap"><table class="t"><thead><tr><th>月份</th><th>狀態</th><th class="n">待過帳</th><th class="n">已過帳</th><th class="n">作廢</th>
         <th class="n">本期借方</th><th class="n">本期貸方</th><th>結帳</th><th></th></tr></thead><tbody>
         ${ps.map((p) => `<tr><td>${rocP(p.period)}</td><td>${p.closed ? tag('已結帳') : '開放'}</td>
           <td class="n">${p.open_count ? `<span class="bad">${p.open_count}</span>` : 0}</td><td class="n">${p.posted_count}</td><td class="n">${p.void_count}</td>
           <td class="n money">${p.closed ? num(p.dr_total) : ''}</td><td class="n money">${p.closed ? num(p.cr_total) : ''}</td>
           <td><small>${p.closed ? `${esc(p.closed_by)} ${esc(String(p.closed_at).slice(0, 16).replace('T', ' '))}` : ''}</small></td>
-          <td><button class="small pTrial" data-p="${esc(p.period)}">科目餘額表</button></td></tr>`).join('')}
+          <td><button class="small pTrial" data-p="${esc(p.period)}">科目餘額表</button>
+            ${p.closed && p.period === lastClosed ? ` <button class="small pReopen" data-p="${esc(p.period)}">取消結帳</button>` : ''}</td></tr>`).join('')}
         </tbody></table></div>`;
+      const lg = await get('periodlog');
+      $('pLog').innerHTML = lg.length ? `<div class="wrap"><table class="t"><thead><tr><th>月份</th><th>動作</th><th>原因</th><th>人員</th><th>時間</th></tr></thead><tbody>
+        ${lg.map((x) => `<tr><td>${rocP(x.period)}</td><td>${esc(x.action)}</td><td>${esc(x.reason)}</td><td>${esc(x.user_code)}</td><td><small>${esc(String(x.at).slice(0, 16).replace('T', ' '))}</small></td></tr>`).join('')}
+        </tbody></table></div>` : empty('尚無紀錄');
     } catch (e) { $('pOut').innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
   }
   $('pOut').addEventListener('click', (e) => {
+    if (e.target.classList.contains('pReopen')) {
+      const p = e.target.dataset.p;
+      const reason = prompt(`取消 ${rocP(p)} 結帳的原因（會留紀錄）：`);
+      if (!reason) return;
+      busy(e.target, async () => { await post({ op: 'reopen', period: rocP(p), reason }); toast(`${rocP(p)} 已取消結帳`); await loadPeriods(); });
+      return;
+    }
     if (!e.target.classList.contains('pTrial')) return;
     $('tMonth').value = rocP(e.target.dataset.p);
     document.querySelector('.tabs button[data-tab="trial"]').click();
@@ -1060,7 +1272,7 @@
   });
   $('btnClose').onclick = (e) => busy(e.target, async () => {
     const p = $('pMonth').value.trim();
-    if (!confirm(`確定將 ${p} 月結？結帳後不能再開立、過帳或作廢該月傳票，也不能解鎖。`)) return;
+    if (!confirm(`確定將 ${p} 月結？結帳後不能再開立、過帳或作廢該月傳票。`)) return;
     const r = await post({ op: 'close', period: p });
     toast(`${p} 已結帳（借貸各 ${num(r.dr_total)}）`);
     await loadPeriods();

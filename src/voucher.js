@@ -215,6 +215,8 @@ const VTYPES = {
   VAT: { kind: '轉帳傳票', label: '營業稅' },
   VATPAY: { kind: '支出傳票', label: '繳納營業稅' },
   RI: { kind: '轉帳傳票', label: '再保分出' },
+  MANUAL: { kind: '轉帳傳票', label: '人工傳票' },
+  OPEN: { kind: '轉帳傳票', label: '開帳' },
   RISET: { kind: '轉帳傳票', label: '再保帳單結算' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
