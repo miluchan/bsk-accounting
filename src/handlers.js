@@ -204,7 +204,7 @@ const handlers = {
           if (!String(body.reason || '').trim()) throw new HttpError(400, '請輸入沖正原因');
           return ok(await db.reverseVoucher(String(body.no), body.reason, user.c));
         case 'close':
-          return ok(await db.closePeriod(period(body.period), user.c));
+          return ok(await db.closePeriod(period(body.period), user.c, body.acks || {}, String(body.ack_all || '')));
         case 'payreg':
           return ok(await db.createPayment(payInput(body), user.c));
         case 'paycfm': {
@@ -362,6 +362,7 @@ const handlers = {
       }
       case 'brokers': return ok(await db.listBrokers());
       case 'reserve': return ok(await db.reservePreview(period(query.period)));
+      case 'closecheck': return ok(await db.closeCheckList(period(query.period)));
       case 'accounts': return ok(await db.listAccounts());
       case 'manuals': {
         const from = isoDate(query.from), to = isoDate(query.to);

@@ -90,7 +90,7 @@ test('營業稅', async () => {
   assert.strictEqual((await acct('POST', { op: 'vatcreate', period: pp })).status, 409, '每期一張');
 
   // 雙月月結：沒開營業稅傳票 → 擋
-  const closeTo = (p) => acct('POST', { op: 'close', period: p });
+  const closeTo = (p) => acct('POST', { op: 'close', ack_all: '測試確認', period: p });
   const reserve = async (p) => { const r = await acct('POST', { op: 'reservecreate', period: p }); assert.strictEqual(r.status, 200, JSON.stringify(r.data)); await acct('POST', { op: 'post', nos: [r.data.voucher_no] }); return r.data.voucher_no; };
   for (let p = pp; p < cur; p = addM(p, 1)) {
     if (!(await sql(`SELECT 1 FROM gl_voucher WHERE to_char(vdate, 'YYYY-MM') = '${p}' AND status <> '已作廢'`)).length) continue;

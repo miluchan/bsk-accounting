@@ -1270,12 +1270,39 @@
     document.querySelector('.tabs button[data-tab="trial"]').click();
     $('btnTrial').click();
   });
+  let ckData = null;
+  const LV = { hard: '硬性', warn: '提醒', manual: '人工確認' };
+  const ST = { ok: '<span class="ok">✓ 通過</span>', fail: '<span class="bad">✗ 未通過</span>', warn: '<span class="warn">! 異常</span>', na: '<span class="hint">—</span>' };
+  async function loadCheck() {
+    ckData = await get('closecheck', { period: $('pMonth').value.trim() });
+    const d = ckData;
+    const saved = Object.fromEntries((d.saved || []).map((x) => [x.item_key, x]));
+    const need = (x) => x.status === 'warn' || x.level === 'manual';
+    const tabBtn = (t) => (t ? ` <a href="#" class="ckGo" data-tab="${t}">前往</a>` : '');
+    $('ckOut').innerHTML = `<h3 class="sec">月結檢核清單 <small class="hint">${rocP(d.period)}${d.closed ? '（已結帳，以下為結帳時的確認說明）' : ''}</small></h3>
+      <div class="wrap"><table class="t"><thead><tr><th style="width:80px">類別</th><th>檢核項目</th><th style="width:90px">結果</th><th>說明</th><th style="width:260px">確認說明</th></tr></thead><tbody>
+      ${d.items.map((x) => `<tr><td>${LV[x.level]}</td><td>${esc(x.title)}${!['ok', 'na'].includes(x.status) ? tabBtn(x.tab) : ''}</td><td>${x.level === 'manual' ? '<span class="hint">人工</span>' : ST[x.status]}</td>
+        <td><small>${esc(x.detail || '')}</small></td>
+        <td>${d.closed ? `<small>${esc((saved[x.key] || {}).note || '')}</small>` : need(x) ? `<input class="ckNote" data-k="${esc(x.key)}" maxlength="200" style="width:100%" placeholder="${x.level === 'manual' ? '例：已核對' : '說明原因或處理方式'}">` : ''}</td></tr>`).join('')}
+      </tbody></table></div>
+      ${d.closed ? '' : d.can_close ? '<p class="hint">硬性條件全部通過；「異常」與「人工確認」項目填寫確認說明後即可月結，說明會隨結帳留存。</p>' : '<p class="bad">還有硬性條件未通過，處理後再按「檢核清單」重新檢查。</p>'}`;
+  }
+  $('btnCheck').onclick = (e) => busy(e.target, loadCheck);
+  $('ckOut').addEventListener('click', (e) => {
+    if (!e.target.classList.contains('ckGo')) return;
+    e.preventDefault();
+    const b = document.querySelector(`.tabs button[data-tab="${e.target.dataset.tab}"]`);
+    if (b) b.click();
+  });
   $('btnClose').onclick = (e) => busy(e.target, async () => {
     const p = $('pMonth').value.trim();
+    if (!ckData || ckData.period !== (/^\d{5}$/.test(p) ? `${Number(p.slice(0, 3)) + 1911}-${p.slice(3)}` : p)) { await loadCheck(); return toast('請先看完檢核清單、填寫確認說明，再按一次「月結」'); }
+    const acks = {};
+    document.querySelectorAll('.ckNote').forEach((i) => { if (i.value.trim()) acks[i.dataset.k] = i.value.trim(); });
     if (!confirm(`確定將 ${p} 月結？結帳後不能再開立、過帳或作廢該月傳票。`)) return;
-    const r = await post({ op: 'close', period: p });
+    const r = await post({ op: 'close', period: p, acks });
     toast(`${p} 已結帳（借貸各 ${num(r.dr_total)}）`);
-    await loadPeriods();
+    await loadPeriods(); await loadCheck();
   });
 
   // ═════════ 科目餘額表 ═════════

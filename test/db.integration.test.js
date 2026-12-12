@@ -73,7 +73,7 @@ test('財會整合流程', async () => {
   assert.notStrictEqual(receipt2, byType.RECEIPT);
 
   // 月結前檢查：未過帳
-  let close = await acct('POST', { op: 'close', period: rocToday.slice(0, 5) });
+  let close = await acct('POST', { op: 'close', ack_all: '測試確認', period: rocToday.slice(0, 5) });
   assert.strictEqual(close.status, 409);
   assert.match(close.data.error, /未過帳/);
 
@@ -115,7 +115,7 @@ test('財會整合流程', async () => {
 
   // 有待開立來源 → 不能月結
   await acct('POST', { op: 'post', nos: [rv.data.reversal_no] });
-  close = await acct('POST', { op: 'close', period });
+  close = await acct('POST', { op: 'close', ack_all: '測試確認', period });
   assert.strictEqual(close.status, 409);
   assert.match(close.data.error, /未開立傳票/);
   tb = await acct('GET', { op: 'trial', period });
@@ -128,10 +128,10 @@ test('財會整合流程', async () => {
   // 月結
   { const rs = await acct('POST', { op: 'reservecreate', period: period }); assert.strictEqual(rs.status, 200, JSON.stringify(rs.data)); await acct('POST', { op: 'post', nos: [rs.data.voucher_no] }); }
   { let pm = String(period); if (/^\d{5}$/.test(pm)) pm = `${Number(pm.slice(0, 3)) + 1911}-${pm.slice(3)}`; { const rr = await acct('POST', { op: 'ricreate', period: pm }); if (rr.status === 200) await acct('POST', { op: 'post', nos: [rr.data.voucher_no] }); } if (Number(pm.slice(5)) % 2 === 0) { const vr = await acct('POST', { op: 'vatcreate', period: `${pm.slice(0, 5)}${String(Number(pm.slice(5)) - 1).padStart(2, '0')}` }); assert.strictEqual(vr.status, 200, JSON.stringify(vr.data)); if (vr.data.voucher_no) await acct('POST', { op: 'post', nos: [vr.data.voucher_no] }); } }
-  close = await acct('POST', { op: 'close', period: rocToday.slice(0, 5) });
+  close = await acct('POST', { op: 'close', ack_all: '測試確認', period: rocToday.slice(0, 5) });
   assert.strictEqual(close.status, 200, JSON.stringify(close.data));
   assert.strictEqual(close.data.dr_total, close.data.cr_total);
-  assert.strictEqual((await acct('POST', { op: 'close', period })).status, 409, '不能重複結帳');
+  assert.strictEqual((await acct('POST', { op: 'close', ack_all: '測試確認', period })).status, 409, '不能重複結帳');
   const periods = await acct('GET', { op: 'periods' });
   assert.ok(periods.data.find((p) => p.period === period).closed);
 

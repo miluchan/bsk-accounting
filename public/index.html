@@ -224,9 +224,11 @@
   <section id="tab-close" class="panel hidden">
     <div class="bar">
       <label>月份 <input id="pMonth" class="d5" maxlength="5" inputmode="numeric" placeholder="11512"></label>
+      <button type="button" id="btnCheck">檢核清單</button>
       <button type="button" id="btnClose" class="primary">月結</button>
-      <span class="hint">條件：該月傳票全部過帳、沒有待開立帳款、前面月份已結帳、借貸平衡。結帳後原則上不再更動，更正開下月沖正傳票；確有必要（例如補登開業股款）可「取消結帳」最後一個結帳月份，需填原因並留紀錄。</span>
+      <span class="hint">先按「檢核清單」：硬性條件（傳票過帳、帳款開立、準備金、再保、營業稅、借貸平衡）要全部通過；提醒項目有異常、人工確認項目要填確認說明，結帳時一起留存。結帳後原則上不再更動，更正開下月沖正傳票；確有必要（例如補登開業股款）可「取消結帳」最後一個結帳月份，需填原因並留紀錄。</span>
     </div>
+    <div id="ckOut"></div>
     <div id="pOut"></div>
     <h3 class="sec">結帳紀錄</h3>
     <div id="pLog"></div>

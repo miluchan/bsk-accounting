@@ -120,13 +120,13 @@ test('理賠付款整合流程', async () => {
   // 已付款未開傳票 → 不能月結
   const p3 = await acct('POST', { op: 'payreg', iclose, payee_name: '王小明', pay_cond: '1', amount: 5000 });
   await acct('POST', { op: 'paycfm', ids: [p3.data.id] });
-  let close = await acct('POST', { op: 'close', period: today.slice(0, 7) });
+  let close = await acct('POST', { op: 'close', ack_all: '測試確認', period: today.slice(0, 7) });
   assert.match(close.data.error, /付款 1/);
   await acct('POST', { op: 'create', ...rng });
   await acct('POST', { op: 'post', ...rng });
   { const rs = await acct('POST', { op: 'reservecreate', period: today.slice(0, 7) }); assert.strictEqual(rs.status, 200, JSON.stringify(rs.data)); await acct('POST', { op: 'post', nos: [rs.data.voucher_no] }); }
   { let pm = String(today.slice(0, 7)); if (/^\d{5}$/.test(pm)) pm = `${Number(pm.slice(0, 3)) + 1911}-${pm.slice(3)}`; { const rr = await acct('POST', { op: 'ricreate', period: pm }); if (rr.status === 200) await acct('POST', { op: 'post', nos: [rr.data.voucher_no] }); } if (Number(pm.slice(5)) % 2 === 0) { const vr = await acct('POST', { op: 'vatcreate', period: `${pm.slice(0, 5)}${String(Number(pm.slice(5)) - 1).padStart(2, '0')}` }); assert.strictEqual(vr.status, 200, JSON.stringify(vr.data)); if (vr.data.voucher_no) await acct('POST', { op: 'post', nos: [vr.data.voucher_no] }); } }
-  close = await acct('POST', { op: 'close', period: today.slice(0, 7) });
+  close = await acct('POST', { op: 'close', ack_all: '測試確認', period: today.slice(0, 7) });
   assert.strictEqual(close.status, 200, JSON.stringify(close.data));
   assert.strictEqual((await acct('GET', { op: 'sub', kind: 'AP' })).data.items.length, 0, '應付賠款付清');
   assert.strictEqual(await claimSta(iclose), 'P');

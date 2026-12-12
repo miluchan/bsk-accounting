@@ -446,4 +446,17 @@ CREATE TABLE IF NOT EXISTS gl_period_log (
 );
 ALTER TABLE gl_voucher ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(10) NOT NULL DEFAULT '';   -- 將來分權：覆核人
 ALTER TABLE gl_voucher ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS gl_close_check (            -- 月結檢核清單（結帳時的快照與確認說明）
+  id         BIGSERIAL    PRIMARY KEY,
+  period     CHAR(7)      NOT NULL,
+  item_key   VARCHAR(20)  NOT NULL,
+  level      VARCHAR(6)   NOT NULL,                     -- hard / warn / manual
+  title      VARCHAR(60)  NOT NULL,
+  status     VARCHAR(4)   NOT NULL,                     -- ok / warn / na
+  detail     VARCHAR(300) NOT NULL DEFAULT '',
+  note       VARCHAR(200) NOT NULL DEFAULT '',          -- 確認說明
+  user_code  VARCHAR(10)  NOT NULL DEFAULT '',
+  at         TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS gl_close_check_x1 ON gl_close_check (period);
 `;

@@ -392,59 +392,174 @@ async function listPeriods() {
 /**
  * 月結：該月傳票都已過帳、沒有待開立的來源、前面月份都已結帳、借貸平衡 → 鎖定
  */
-async function closePeriod(period, user) {
+/**
+ * 月結檢核清單：
+ *   hard   硬性條件，未通過不能結帳
+ *   warn   提醒項目，有異常時要填說明確認後才能結帳
+ *   manual 人工確認項目（系統無法自動判斷），每月都要勾選確認
+ */
+async function closeChecks(client, period) {
+  const closed = await closedSet(client);
+  const start = `${period}-01`;
+  const end = `${nextMonth(period)}-01`;
+  const lastDay = new Date(Date.parse(end) - 86400000).toISOString().slice(0, 10);
+  const items = [];
+  const add = (level, key, title, ok, detail, tab = '') => items.push({ level, key, title, status: ok === null ? 'na' : ok ? 'ok' : level === 'hard' ? 'fail' : 'warn', detail, tab });
+  const daysBefore = (d, n) => new Date(Date.parse(d) - n * 86400000).toISOString().slice(0, 10);
+
+  // ── 硬性條件 ──
+  const { rows: earlier } = await client.query(
+    `SELECT DISTINCT to_char(vdate, 'YYYY-MM') AS p FROM gl_voucher WHERE status <> '已作廢' AND vdate < $1 ORDER BY 1`, [start]);
+  const open = earlier.map((r) => r.p).filter((x) => !closed.has(x));
+  add('hard', 'prior', '前面月份已結帳', !open.length, open.length ? `請先結帳 ${open.join('、')}` : '', 'close');
+  const { rows: [u] } = await client.query(`SELECT count(*)::int AS n FROM gl_voucher WHERE status = '已開立' AND vdate >= $1 AND vdate < $2`, [start, end]);
+  add('hard', 'unposted', '傳票全部過帳', !u.n, u.n ? `${period} 還有 ${u.n} 張傳票未過帳` : '', 'vouchers');
+  const p = await pendingSources(client, start, lastDay);
+  const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length + p.refundRows.length;
+  add('hard', 'sources', '業務帳款全部開立傳票', !pending, pending ? `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、`
+    + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}）` : '', 'create');
+  if ((await reserveReady(client)).run) {
+    const run = await reserveRunOf(client, period);
+    const same = run ? reserveSame(run, await reserveCompute(client, period)) : false;
+    add('hard', 'reserve', '準備金已開立且與重算一致', !!run && same,
+      !run ? `${period} 還沒開立準備金傳票（未滿期保費準備、強制險特別準備），請到「準備金」作業開立`
+        : !same ? `${period} 準備金傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）準備金傳票 ${run.voucher_no} 後重開` : '', 'reserve');
+  }
+  if (await riReady(client)) {
+    const { items: ri } = await riPending(client, lastDay);
+    const n = new Set(ri.map((x) => x.src_type + x.src_id)).size;
+    add('hard', 'ri', '保費、賠款全部分保', !n, n ? `${period} 還有 ${n} 筆保費／賠款未分保，請到「再保」作業開立再保傳票` : '', 'ri');
+  }
+  if (Number(period.slice(5)) % 2 === 0 && (await vatReady(client))) {
+    const vp = `${period.slice(0, 5)}${String(Number(period.slice(5)) - 1).padStart(2, '0')}`;
+    const run = await vatRunOf(client, vp);
+    const same = run ? vatSame(run, await vatCompute(client, vp)) : false;
+    add('hard', 'vat', '營業稅傳票已開立且與重算一致（申報期末）', !!run && same,
+      !run ? `${period} 是營業稅申報期末，請先到「營業稅」作業開立 ${vp} 期營業稅傳票`
+        : !same ? `營業稅傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）營業稅傳票 ${run.voucher_no || ''} 後重開` : '', 'vat');
+  }
+  const { rows: [t] } = await client.query(
+    `SELECT COALESCE(SUM(l.dr), 0)::bigint AS dr, COALESCE(SUM(l.cr), 0)::bigint AS cr
+       FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+      WHERE v.status IN ('已過帳', '已沖正') AND v.vdate >= $1 AND v.vdate < $2`, [start, end]);
+  add('hard', 'balance', '當月借貸平衡', Number(t.dr) === Number(t.cr), Number(t.dr) !== Number(t.cr) ? `${period} 借貸不平衡（借 ${t.dr}／貸 ${t.cr}）` : `借貸各 ${Number(t.dr)}`);
+
+  // ── 提醒項目 ──
+  const { rows: [sp] } = await client.query(
+    `SELECT count(*)::int AS n, COALESCE(SUM(amount), 0)::bigint AS amt FROM prem_suspense WHERE status = '未沖銷' AND rcv_date <= $1`, [daysBefore(lastDay, 30)]);
+  add('warn', 'suspense', '暫收保費沒有超過 30 天未沖銷', !sp.n, sp.n ? `${sp.n} 筆、${Number(sp.amt)} 元超過 30 天未沖銷` : '', 'query');
+  const aged = async (kind, days, label) => {
+    const sl = await subledger(kind, lastDay, client);
+    const over = sl.items.filter((x) => x.balance > 0 && x.age_days > days);
+    return { n: over.length, amt: over.reduce((a, x) => a + x.balance, 0), neg: sl.items.filter((x) => x.balance < 0).length, label };
+  };
+  const ar = await aged('AR', 90);
+  add('warn', 'ar', '應收保費沒有逾期 90 天以上、沒有溢收（負餘額）', !ar.n && !ar.neg,
+    [ar.n ? `逾 90 天 ${ar.n} 筆、${ar.amt} 元` : '', ar.neg ? `負餘額（溢收或沖帳錯誤）${ar.neg} 筆` : ''].filter(Boolean).join('；'), 'sub');
+  const ap = await aged('AP', 30);
+  add('warn', 'ap', '應付賠款沒有結案超過 30 天未付', !ap.n, ap.n ? `${ap.n} 案、${ap.amt} 元結案超過 30 天未付款` : '', 'pay');
+  if ((await client.query("SELECT to_regclass('public.comm_stmt') IS NOT NULL AS ok")).rows[0].ok) {
+    const { rows: [cs] } = await client.query(
+      `SELECT count(*)::int AS n, COALESCE(SUM(net_amt), 0)::bigint AS amt FROM comm_stmt WHERE status = '已確認' AND confirmed_at::date <= $1`, [daysBefore(lastDay, 30)]);
+    add('warn', 'commstmt', '佣金對帳單沒有確認超過 30 天未付', !cs.n, cs.n ? `${cs.n} 張、${Number(cs.amt)} 元確認超過 30 天未付款` : '', 'stmt');
+  }
+  if (await riReady(client)) {
+    const qEnd = (() => { const m = Number(period.slice(5)); const qm = m - ((m - 1) % 3) - 1; return qm > 0 ? U.monthEnd(`${period.slice(0, 5)}${String(qm).padStart(2, '0')}`) : U.monthEnd(`${Number(period.slice(0, 4)) - 1}-12`); })();
+    const { rows: [rc] } = await client.query(`SELECT count(*)::int AS n FROM ri_cession WHERE stmt_id IS NULL AND adate <= $1`, [qEnd]);
+    const { rows: [rs] } = await client.query(`SELECT count(*)::int AS n FROM ri_stmt WHERE status = '未結' AND created_at::date <= $1`, [daysBefore(lastDay, 60)]);
+    add('warn', 'ristmt', '已結束季別的再保帳單都已產生、沒有超過 60 天未結算', !rc.n && !rs.n,
+      [rc.n ? `${roc(qEnd).slice(0, 5)} 以前季別還有 ${rc.n} 筆分保明細未出再保帳單` : '', rs.n ? `${rs.n} 張再保帳單產生超過 60 天未結算` : ''].filter(Boolean).join('；'), 'ristmt');
+  }
+  if (await vatReady(client)) {
+    const { rows: due } = await client.query(
+      `SELECT period, tax FROM vat_run WHERE status = '有效' AND tax > 0 AND pay_voucher_no IS NULL AND (pto + interval '15 days')::date <= $1 ORDER BY period`, [lastDay]);
+    add('warn', 'vatpay', '營業稅都已在期限內繳納', !due.length, due.length ? `${due.map((r) => `${rocP(r.period.trim())} 期 ${Number(r.tax)} 元`).join('、')} 已過繳納期限（次期 15 日）未繳` : '', 'vat');
+  }
+  // 經常性費用：上月有、本月沒有
+  const prevStart = (() => { const [y, m] = period.split('-').map(Number); return m === 1 ? `${y - 1}-12-01` : `${y}-${String(m - 1).padStart(2, '0')}-01`; })();
+  const { rows: missing } = await client.query(
+    `SELECT a.code, a.name FROM gl_accounts a
+      WHERE a.code BETWEEN '6101' AND '6199' AND a.code NOT IN ('6112', '6114', '6115')
+        AND EXISTS (SELECT 1 FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+                     WHERE l.account_code = a.code AND v.status = ANY($3) AND v.vdate >= $1 AND v.vdate < $2)
+        AND NOT EXISTS (SELECT 1 FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+                     WHERE l.account_code = a.code AND v.status <> '已作廢' AND v.vdate >= $2 AND v.vdate < $4)
+      ORDER BY a.code`, [prevStart, start, POSTED, end]);
+  add('warn', 'accrual', '經常性費用已入帳或估列（上月有、本月沒有的費用）', !missing.length,
+    missing.length ? missing.map((r) => `${r.code.trim()} ${r.name.trim()}`).join('、') : '', 'manual');
+  const { rows: [fa] } = await client.query(
+    `SELECT COALESCE(SUM(l.dr - l.cr) FILTER (WHERE l.account_code IN ('1302', '1303', '1304', '1305', '1306', '1351', '1401')), 0)::bigint AS cost,
+            count(*) FILTER (WHERE l.account_code IN ('6114', '6115') AND v.vdate >= $2)::int AS dep
+       FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no WHERE v.status <> '已作廢' AND v.vdate <= $1`, [lastDay, start]);
+  add('warn', 'depr', '應折舊、攤銷的資產本月已提列', Number(fa.cost) > 0 ? fa.dep > 0 : null,
+    Number(fa.cost) > 0 && !fa.dep ? `不動產及設備、使用權資產、無形資產成本 ${Number(fa.cost)} 元，本月沒有折舊或攤銷分錄（土地不提折舊）` : '', 'manual');
+  // 異常變動：損益表項目與上月相比
+  const { rows: mv } = await client.query(
+    `SELECT a.fs_line, a.category,
+            COALESCE(SUM(l.dr - l.cr) FILTER (WHERE v.vdate >= $2 AND v.vdate < $3), 0)::bigint AS cur,
+            COALESCE(SUM(l.dr - l.cr) FILTER (WHERE v.vdate >= $1 AND v.vdate < $2), 0)::bigint AS prev
+       FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no JOIN gl_accounts a ON a.code = l.account_code
+      WHERE v.status = ANY($4) AND v.vdate >= $1 AND v.vdate < $3 AND a.category IN ('收入', '費用')
+      GROUP BY a.fs_line, a.category`, [prevStart, start, end, POSTED]);
+  const jumps = mv.map((r) => ({ line: r.fs_line.trim(), cur: Math.abs(Number(r.cur)), prev: Math.abs(Number(r.prev)) }))
+    .filter((r) => r.prev && Math.abs(r.cur - r.prev) >= 100000 && Math.abs(r.cur - r.prev) / r.prev > 0.5);
+  add('warn', 'variance', '損益項目與上月相比沒有大幅變動（±50% 且 10 萬元以上）', !jumps.length,
+    jumps.map((r) => `${r.line} ${r.prev} → ${r.cur}（${r.cur > r.prev ? '+' : ''}${Math.round((r.cur - r.prev) / r.prev * 100)}%）`).join('；'), 'fs');
+
+  // ── 人工確認 ──
+  const { rows: [bk] } = await client.query(
+    `SELECT (SELECT COALESCE(SUM(l.dr - l.cr), 0) FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+              JOIN bank_accounts b ON b.account_code = l.account_code WHERE v.status = ANY($2) AND v.vdate <= $1)::bigint AS gl,
+            (SELECT COALESCE(SUM(CASE dc WHEN 'D' THEN amount ELSE -amount END), 0) FROM bank_txn WHERE txn_date <= $1)::bigint AS txn`, [lastDay, POSTED]);
+  add('manual', 'bank', '銀行存款已與銀行對帳單核對', null,
+    `帳上銀行存款 ${Number(bk.gl)} 元；系統銀存收支登錄淨額 ${Number(bk.txn)} 元${Number(bk.gl) !== Number(bk.txn) ? `（差 ${Number(bk.gl) - Number(bk.txn)} 元，人工傳票的收付不會登錄銀存收支，請一併核對）` : ''}`, 'query');
+  add('manual', 'estimates', '薪資、獎金、利息、所得稅等應計項目已檢視並估列', null, '系統無法判斷是否需要估列，請確認', 'manual');
+  return items;
+}
+
+async function closeCheckList(period) {
+  if (!/^\d{4}-\d{2}$/.test(period)) throw new DbError(400, '月份格式為 YYYY-MM');
+  const client = await getPool().connect();
+  try {
+    const items = await closeChecks(client, period);
+    const closed = (await closedSet(client)).has(period);
+    let saved = [];
+    if ((await client.query("SELECT to_regclass('public.gl_close_check') IS NOT NULL AS ok")).rows[0].ok) {
+      saved = (await client.query('SELECT item_key, status, note, user_code, at FROM gl_close_check WHERE period = $1 ORDER BY id', [period])).rows.map(trimRow);
+    }
+    return { period, closed, items, saved, can_close: !closed && items.every((x) => x.level !== 'hard' || x.status !== 'fail') };
+  } finally {
+    client.release();
+  }
+}
+
+/** 月結：硬性條件全過；提醒項目有異常、人工確認項目都要附確認說明（acks：{ key: 說明 }，或 ack_all 同一說明） */
+async function closePeriod(period, user, acks = {}, ackAll = '') {
   if (!/^\d{4}-\d{2}$/.test(period)) throw new DbError(400, '月份格式為 YYYY-MM');
   return tx(async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('gl_period_close'))");
     const closed = await closedSet(client);
     if (closed.has(period)) throw new DbError(409, `${period} 已結帳`);
     if (period > periodOf(taipeiToday())) throw new DbError(409, '不能結還沒到的月份');
-    const start = `${period}-01`;
-    const end = `${nextMonth(period)}-01`;
-    const { rows: [u] } = await client.query(
-      `SELECT count(*)::int AS n FROM gl_voucher WHERE status = '已開立' AND vdate >= $1 AND vdate < $2`, [start, end]);
-    if (u.n) throw new DbError(409, `${period} 還有 ${u.n} 張傳票未過帳`);
-    const { rows: earlier } = await client.query(
-      `SELECT DISTINCT to_char(vdate, 'YYYY-MM') AS p FROM gl_voucher WHERE status <> '已作廢' AND vdate < $1 ORDER BY 1`, [start]);
-    const open = earlier.map((r) => r.p).filter((p) => !closed.has(p));
-    if (open.length) throw new DbError(409, `請先結帳 ${open.join('、')}`);
-    const lastDay = new Date(Date.parse(end) - 86400000).toISOString().slice(0, 10);
-    const p = await pendingSources(client, start, lastDay);
-    const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length
-      + p.refundRows.length;
-    if (pending) {
-      throw new DbError(409, `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、`
-        + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}）`);
-    }
-    // 準備金：該月要開立準備金傳票，且與重算結果一致（之後有出單、批改 → 作廢重開）
-    if ((await reserveReady(client)).run) {
-      const run = await reserveRunOf(client, period);
-      if (!run) throw new DbError(409, `${period} 還沒開立準備金傳票（未滿期保費準備、強制險特別準備），請到「準備金」作業開立`);
-      if (!reserveSame(run, await reserveCompute(client, period))) {
-        throw new DbError(409, `${period} 準備金傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）準備金傳票 ${run.voucher_no} 後重開`);
-      }
-    }
-    // 再保：到月底為止的保費、賠款都要分保（開立再保傳票）
-    if (await riReady(client)) {
-      const { items } = await riPending(client, lastDay);
-      if (items.length) throw new DbError(409, `${period} 還有 ${new Set(items.map((x) => x.src_type + x.src_id)).size} 筆保費／賠款未分保，請到「再保」作業開立再保傳票`);
-    }
-    // 營業稅：雙月（申報期末）要開立營業稅傳票，且與重算結果一致
-    if (Number(period.slice(5)) % 2 === 0 && (await vatReady(client))) {
-      const vp = `${period.slice(0, 5)}${String(Number(period.slice(5)) - 1).padStart(2, '0')}`;
-      const run = await vatRunOf(client, vp);
-      if (!run) throw new DbError(409, `${period} 是營業稅申報期末，請先到「營業稅」作業開立 ${vp} 期營業稅傳票`);
-      if (!vatSame(run, await vatCompute(client, vp))) {
-        throw new DbError(409, `營業稅傳票開立後帳款有異動，重算結果不同；請作廢（或沖正）營業稅傳票 ${run.voucher_no || ''} 後重開`);
-      }
-    }
+    const items = await closeChecks(client, period);
+    const fail = items.find((x) => x.level === 'hard' && x.status === 'fail');
+    if (fail) throw new DbError(409, fail.detail);
+    const need = items.filter((x) => x.status === 'warn' || x.level === 'manual');
+    const noteOf = (k) => String((acks && acks[k]) || ackAll || '').trim();
+    const miss = need.filter((x) => !noteOf(x.key));
+    if (miss.length) throw new DbError(409, `請先確認月結檢核清單：${miss.map((x) => x.title).join('、')}`);
     const { rows: [t] } = await client.query(
       `SELECT COALESCE(SUM(l.dr), 0)::bigint AS dr, COALESCE(SUM(l.cr), 0)::bigint AS cr
          FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
-        WHERE v.status IN ('已過帳', '已沖正') AND v.vdate >= $1 AND v.vdate < $2`, [start, end]);
-    if (Number(t.dr) !== Number(t.cr)) throw new DbError(409, `${period} 借貸不平衡（借 ${t.dr}／貸 ${t.cr}）`);
+        WHERE v.status IN ('已過帳', '已沖正') AND v.vdate >= $1 AND v.vdate < $2`, [`${period}-01`, `${nextMonth(period)}-01`]);
     await client.query('INSERT INTO gl_period (period, dr_total, cr_total, closed_by) VALUES ($1, $2, $3, $4)',
       [period, t.dr, t.cr, user || '']);
+    if ((await client.query("SELECT to_regclass('public.gl_close_check') IS NOT NULL AS ok")).rows[0].ok) {
+      for (const x of items) {
+        await client.query('INSERT INTO gl_close_check (period, item_key, level, title, status, detail, note, user_code) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+          [period, x.key, x.level, x.title.slice(0, 60), x.status, String(x.detail || '').slice(0, 300), noteOf(x.key).slice(0, 200), user || '']);
+      }
+    }
     if ((await client.query("SELECT to_regclass('public.gl_period_log') IS NOT NULL AS ok")).rows[0].ok) {
       await client.query(`INSERT INTO gl_period_log (period, action, user_code) VALUES ($1, '結帳', $2)`, [period, user || '']);
     }
@@ -493,14 +608,15 @@ async function trialBalance(period, includeUnposted) {
  * 子帳（截至 asof，已過帳）
  * AR 應收保費：依保單號碼，含帳齡；AP 應付保險賠款：依賠款號碼
  */
-async function subledger(kind, asof) {
-  const client = await getPool().connect();
+async function subledger(kind, asof, cx = null) {
+  const qq = cx ? async (sql, params) => (await cx.query(sql, params)).rows : q;
   let gl;
-  try { gl = await loadGl(client); } finally { client.release(); }
+  if (cx) gl = await loadGl(cx);
+  else { const client = await getPool().connect(); try { gl = await loadGl(client); } finally { client.release(); } }
   const codes = kind === 'AP' ? [gl.map.CLAIM_AP || '2141'] : kind === 'CM' ? [gl.map.COMM_AP || '2151']
     : kind === 'RI' ? [gl.map.RI_AP || '2161', gl.map.RI_AR || '1161'] : [gl.map.AR];
   const sign = kind === 'AR' ? 'l.dr - l.cr' : 'l.cr - l.dr';
-  const rows = await q(
+  const rows = await qq(
     `SELECT l.ipolicy1 AS ref, SUM(${sign})::bigint AS balance, max(v.vdate) AS last_date
        FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
       WHERE l.account_code = ANY($1) AND v.status = ANY($2) AND v.vdate <= $3
@@ -508,11 +624,11 @@ async function subledger(kind, asof) {
   const refs = rows.map((r) => r.ref).filter(Boolean);
   let info = [];
   if (refs.length && kind === 'AP') {
-    info = await q(`SELECT rtrim(iclose) AS ref, rtrim(iclaim) AS iclaim, rtrim(ipolicy1) AS ipolicy1, dclose AS base_date, rtrim(fstl_sta) AS fstl_sta
+    info = await qq(`SELECT rtrim(iclose) AS ref, rtrim(iclaim) AS iclaim, rtrim(ipolicy1) AS ipolicy1, dclose AS base_date, rtrim(fstl_sta) AS fstl_sta
                       FROM ao_stl_close WHERE rtrim(iclose) = ANY($1)`, [refs]);
   } else if (refs.length && kind === 'CM') {
     // 應付佣金：依受款人（保經代號／公司業代代號），附可付（已收費）金額
-    info = await q(
+    info = await qq(
       `SELECT x.ref, max(b.name) AS payee_name, max(u.user_name) AS officer_name, max(x.agent_type) AS agent_type,
               SUM(x.mcommit_nt) FILTER (WHERE x.fstatus = 'R')::bigint AS payable, SUM(x.mcommit_nt) FILTER (WHERE x.fstatus = 'N')::bigint AS unreceived,
               SUM(x.mcommit_nt) FILTER (WHERE x.fstatus = 'S')::bigint AS grouped, min(x.dplyend) AS base_date
@@ -523,9 +639,9 @@ async function subledger(kind, asof) {
         WHERE x.ref = ANY($1) GROUP BY x.ref`, [refs]);
     info = info.map((r) => ({ ...r, payee_name: r.payee_name || r.officer_name || '', payable: Number(r.payable || 0), unreceived: Number(r.unreceived || 0), grouped: Number(r.grouped || 0) }));
   } else if (refs.length && kind === 'RI') {
-    info = await q(`SELECT rtrim(code) AS ref, rtrim(name) AS payee_name FROM ri_reinsurer WHERE code = ANY($1)`, [refs]);
+    info = await qq(`SELECT rtrim(code) AS ref, rtrim(name) AS payee_name FROM ri_reinsurer WHERE code = ANY($1)`, [refs]);
   } else if (refs.length) {
-    info = await q(`SELECT rtrim(ipolicy1) AS ref, rtrim(nassured) AS nassured, rtrim(insure_type) AS insure_type, dplyend AS base_date, mprem_nt, rtrim(frcvpay) AS frcvpay
+    info = await qq(`SELECT rtrim(ipolicy1) AS ref, rtrim(nassured) AS nassured, rtrim(insure_type) AS insure_type, dplyend AS base_date, mprem_nt, rtrim(frcvpay) AS frcvpay
                       FROM ao_plyedr_prem WHERE ftype = 'P' AND rtrim(ipolicy1) = ANY($1)`, [refs]);
   }
   const byRef = new Map(info.map((r) => [r.ref, r]));
@@ -536,7 +652,7 @@ async function subledger(kind, asof) {
     const age = days(x.base_date || r.last_date);
     return { ref: String(r.ref || '').trim() || '（無子帳號）', balance: Number(r.balance), ...x, age_days: age, aging: bucket(age) };
   });
-  const [{ gl_balance }] = await q(
+  const [{ gl_balance }] = await qq(
     `SELECT COALESCE(SUM(${sign}), 0)::bigint AS gl_balance FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
       WHERE l.account_code = ANY($1) AND v.status = ANY($2) AND v.vdate <= $3`, [codes, POSTED, asof]);
   const total = items.reduce((t, r) => t + r.balance, 0);
@@ -2146,6 +2262,7 @@ module.exports = {
   PAY_COND, listPayable, createPayment, confirmPayments, cancelPayment, listPayments,
   reservePreview, reserveCreate,
   vatPreview, vatCreate, vatPay, listVatRuns,
+  closeCheckList,
   listAccounts, saveAccount, saveManual, listManual, reopenPeriod, periodLog, financialStatements,
   riPreview, riCreate, listReinsurers, saveReinsurer, listTreaties, saveTreaty, deleteTreaty,
   riStmtPreview, riStmtCreate, listRiStmts, getRiStmt, riStmtVoid, riStmtSettle,

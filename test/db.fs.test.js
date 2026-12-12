@@ -72,7 +72,15 @@ test('科目表、人工傳票、財務報表', async () => {
     const vr = await acct('POST', { op: 'vatcreate', period: addM(prev, -1) });
     if (vr.data.voucher_no) await acct('POST', { op: 'post', nos: [vr.data.voucher_no] });
   }
-  let cl = await acct('POST', { op: 'close', period: rp(prev) });
+  assert.match((await acct('POST', { op: 'close', period: rp(prev) })).data.error, /請先確認月結檢核清單：.*銀行存款/);
+  const ck = (await acct('GET', { op: 'closecheck', period: rp(prev) })).data;
+  assert.ok(ck.can_close);
+  assert.deepStrictEqual(ck.items.filter((x) => x.level === 'hard').map((x) => x.status).filter((x) => x !== 'ok'), []);
+  const need = ck.items.filter((x) => x.status === 'warn' || x.level === 'manual');
+  assert.deepStrictEqual(need.map((x) => x.key), ['bank', 'estimates']);
+  assert.match(ck.items.find((x) => x.key === 'bank').detail, /帳上銀行存款 600000000/);
+  assert.match((await acct('POST', { op: 'close', period: rp(prev), acks: { bank: '已核對' } })).data.error, /應計項目/);
+  let cl = await acct('POST', { op: 'close', period: rp(prev), acks: { bank: '已核對對帳單', estimates: '開業首月無薪資' } });
   assert.strictEqual(cl.status, 200, JSON.stringify(cl.data));
   assert.match((await acct('POST', { op: 'manualsave', vdate: roc(`${prev}-05`), summary: '補登',
     lines: [{ account_code: '6121', dr: 3000 }, { account_code: '1113', cr: 3000 }] })).data.error, /結帳/);
@@ -83,8 +91,11 @@ test('科目表、人工傳票、財務報表', async () => {
     lines: [{ account_code: '6121', dr: 3000 }, { account_code: '1113', cr: 3000 }] });
   assert.strictEqual(fee.status, 200);
   await acct('POST', { op: 'post', nos: [fee.data.voucher_no] });
-  cl = await acct('POST', { op: 'close', period: rp(prev) });
+  cl = await acct('POST', { op: 'close', ack_all: '測試確認', period: rp(prev) });
   assert.strictEqual(cl.status, 200, JSON.stringify(cl.data));
+  const ck2 = (await acct('GET', { op: 'closecheck', period: rp(prev) })).data;
+  assert.ok(ck2.closed);
+  assert.strictEqual(ck2.saved.find((x) => x.item_key === 'bank').note, '已核對對帳單', '結帳快照保存確認說明');
   const log = (await acct('GET', { op: 'periodlog' })).data;
   assert.deepStrictEqual(log.slice(0, 3).map((x) => x.action), ['結帳', '取消結帳', '結帳']);
 
@@ -101,6 +112,12 @@ test('科目表、人工傳票、財務報表', async () => {
   assert.strictEqual(un.status, 200);
   const list = (await acct('GET', { op: 'manuals', from: roc(`${prev}-01`), to: roc(today) })).data;
   assert.ok(list.some((v) => v.voucher_no === ex.data.voucher_no));
+
+  // 本月檢核：上月有規費、本月沒有 → 提醒估列；有未過帳傳票 → 硬性不通過
+  const ckc = (await acct('GET', { op: 'closecheck', period: rp(cur) })).data;
+  assert.match(ckc.items.find((x) => x.key === 'accrual').detail, /6121 會費及規費/);
+  assert.strictEqual(ckc.items.find((x) => x.key === 'unposted').status, 'fail');
+  assert.ok(!ckc.can_close);
 
   // 財務報表
   const fs = (await acct('GET', { op: 'fs', period: rp(cur) })).data;
