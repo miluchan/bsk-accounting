@@ -125,3 +125,16 @@ table.fs tr.grp td { background: #f7f3ee; }
 table.fs tr.dtl td { color: #666; border-top: none; }
 tr.muted td { color: #aaa; }
 .warn { color: #a66300; font-weight: 700; }
+
+/* 暫收管理 */
+.wrapbar { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+.tag.未沖銷 { background: #fff3cd; color: #7a5b00; }
+.tag.待人工 { background: #fde2df; color: var(--bad); }
+.tag.部分沖銷 { background: #e3e7f7; color: #34408a; }
+.tag.已沖銷 { background: #dcefdc; color: var(--ok); }
+.tag.溢收待退 { background: #ffe6c7; color: #8a4b00; }
+.tag.已退款 { background: #e8d9d8; color: var(--maroon); }
+.tag.有效 { background: #dcefdc; color: var(--ok); }
+.tag.自動 { background: #eee; color: #555; }
+input.alloc { width: 100px; text-align: right; }
+.sp-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }

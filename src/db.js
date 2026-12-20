@@ -55,6 +55,23 @@ const trimRow = (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, 
 /** 已過帳（含已沖正：原傳票仍在帳上，由沖正傳票抵銷） */
 const POSTED = ['已過帳', '已沖正'];
 
+/** 暫收管理（第五階段） */
+const S = require('./suspense')({ tx, q, DbError, assertOpen, closedSet, taipeiToday, roc, periodOf, trimRow });
+const VORDER = { ISSUE: 0, SUSPIN: 1, RECEIPT: 2, SMATCH: 3, CSETTLE: 4, SREFUND: 5, CLAIM: 6, PAYMENT: 7, COMMIT: 8, CPAY: 9, REFUND: 10 };
+/** 組全部傳票：業務帳款＋暫收 */
+function buildAll(p, gl) {
+  const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows, p);
+  const name = (code) => (gl.accounts.find((x) => x.code.trim() === code) || {}).name || code;
+  for (const v of S.build(p.susp, gl)) {
+    v.lines = v.lines.map((l, i) => ({ line_no: i + 1, ...l, account_name: String(name(l.account_code)).trim() }));
+    v.totalDr = v.lines.reduce((t, l) => t + l.dr, 0);
+    v.totalCr = v.lines.reduce((t, l) => t + l.cr, 0);
+    r.vouchers.push(v);
+  }
+  r.vouchers.sort((a, b) => a.vdate.localeCompare(b.vdate) || (VORDER[a.vtype] ?? 99) - (VORDER[b.vtype] ?? 99));
+  return r;
+}
+
 /** 傳票號碼：V + 民國年月日 + 4 碼（與保單共用 policy_no_seq，字首 V） */
 async function nextVoucherNo(client, day) {
   const { rows: [r] } = await client.query(
@@ -96,11 +113,14 @@ async function pendingSources(client, from, to) {
       WHERE a.ftype IN ('P', 'E', '1', '5') AND a.dplyend BETWEEN $1 AND $2 AND a.mprem_nt <> 0
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = a.id AND s.vtype = 'ISSUE')
       ORDER BY a.dplyend, a.ipolicy1, a.id`, [from, to]);
+  // 暫收管理沖銷的帳款改走暫收沖銷傳票（不開收費沖銷傳票）
+  const suspOk = (await client.query("SELECT to_regclass('public.ao_susp_match') IS NOT NULL AS ok")).rows[0].ok;
   const { rows: receiptRows } = await client.query(
     `SELECT ${cols}, t.id AS bank_txn_id FROM ao_plyedr_prem a
        LEFT JOIN bank_txn t ON a.ipay <> '' AND t.ref_no = a.ipay AND t.dc = 'D' AND t.voucher_no IS NULL
       WHERE a.ftype IN ('P', 'E') AND a.frcvpay = 'P' AND a.mprem_nt > 0 AND a.dpay BETWEEN $1 AND $2
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = a.id AND s.vtype = 'RECEIPT')
+        ${suspOk ? "AND NOT EXISTS (SELECT 1 FROM ao_susp_match m WHERE m.ledger_id = a.id AND m.kind = 'M' AND m.status = '有效')" : ''}
       ORDER BY a.dpay, a.ipolicy1`, [from, to]);
   const { rows: claimRows } = await client.query(
     `SELECT c.id, c.iclose, c.iclaim, c.ipolicy1, c.dclose,
@@ -146,7 +166,8 @@ async function pendingSources(client, from, to) {
           AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = comm_stmt.id AND s.vtype = 'CPAY')
         ORDER BY pay_date, stmt_no`, [from, to]));
   }
-  return { issueRows, receiptRows, claimRows, paymentRows, commitRows, cpayRows, refundRows };
+  const susp = await S.pending(client, from, to);
+  return { issueRows, receiptRows, claimRows, paymentRows, commitRows, cpayRows, refundRows, susp };
 }
 
 /**
@@ -168,7 +189,7 @@ async function previewVouchers(from, to) {
   try {
     const gl = await loadGl(client);
     const p = await pendingSources(client, from, to);
-    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows, p);
+    const r = buildAll(p, gl);
     shiftClosed(r.vouchers, await closedSet(client), taipeiToday());
     return r;
   } finally {
@@ -182,7 +203,7 @@ async function createVouchers(from, to, user) {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('gl_voucher_batch'))");
     const gl = await loadGl(client);
     const p = await pendingSources(client, from, to);
-    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows, p);
+    const r = buildAll(p, gl);
     shiftClosed(r.vouchers, await closedSet(client), taipeiToday());
     let bankCode = null;
     for (const v of r.vouchers) {
@@ -201,7 +222,9 @@ async function createVouchers(from, to, user) {
         'INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no) SELECT unnest($1::bigint[]), $2, $3',
         [v.ledgerIds, v.vtype, v.voucher_no]);
       // 回寫：立帳 → 帳款檔 iacc／dacc；收費 → ircv_acc／drcv_acc；理賠結案 → 理賠帳款檔 iacc／dacc；理賠付款 → 付款單
-      if (v.vtype === 'PAYMENT') {
+      if (S.VTYPES[v.vtype]) {
+        await S.writeback(client, v);
+      } else if (v.vtype === 'PAYMENT') {
         await client.query('UPDATE claim_pay SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, v.ledgerIds]);
       } else if (v.vtype === 'COMMIT') {
         await client.query('UPDATE ao_commit SET iacc = $1, dacc = $2 WHERE id = ANY($3::bigint[])', [v.voucher_no, taipeiToday(), v.ledgerIds]);
@@ -314,8 +337,12 @@ async function releaseSources(client, no) {
     }
   }
   // 銀行存款檔：沖銷時建立的存入、付款時建立的支出 → 清除傳票號碼；開傳票時補建的存入（舊資料）→ 刪除，下次開立會再補建
-  await client.query(`UPDATE bank_txn SET voucher_no = NULL WHERE voucher_no = $1 AND (suspense_id IS NOT NULL OR dc = 'C')`, [no]);
-  await client.query(`DELETE FROM bank_txn WHERE voucher_no = $1 AND suspense_id IS NULL AND dc = 'D'`, [no]);
+  await S.release(client, no);
+  const srcCol = (await client.query(
+    "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'bank_txn' AND column_name = 'src_type') AS ok")).rows[0].ok;
+  const own = srcCol ? " OR src_type <> ''" : '';
+  await client.query(`UPDATE bank_txn SET voucher_no = NULL WHERE voucher_no = $1 AND (suspense_id IS NOT NULL OR dc = 'C'${own})`, [no]);
+  await client.query(`DELETE FROM bank_txn WHERE voucher_no = $1 AND suspense_id IS NULL AND dc = 'D'${srcCol ? " AND src_type = ''" : ''}`, [no]);
 }
 
 /** 作廢：只限已開立（未過帳），期間需開放；來源放回待開立 */
@@ -415,9 +442,10 @@ async function closeChecks(client, period) {
   const { rows: [u] } = await client.query(`SELECT count(*)::int AS n FROM gl_voucher WHERE status = '已開立' AND vdate >= $1 AND vdate < $2`, [start, end]);
   add('hard', 'unposted', '傳票全部過帳', !u.n, u.n ? `${period} 還有 ${u.n} 張傳票未過帳` : '', 'vouchers');
   const p = await pendingSources(client, start, lastDay);
-  const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length + p.refundRows.length;
+  const sp = S.pendingCount(p.susp);
+  const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length + p.refundRows.length + sp;
   add('hard', 'sources', '業務帳款全部開立傳票', !pending, pending ? `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、`
-    + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}）` : '', 'create');
+    + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}${sp ? `、暫收 ${sp}` : ''}）` : '', 'create');
   if ((await reserveReady(client)).run) {
     const run = await reserveRunOf(client, period);
     const same = run ? reserveSame(run, await reserveCompute(client, period)) : false;
@@ -445,9 +473,7 @@ async function closeChecks(client, period) {
   add('hard', 'balance', '當月借貸平衡', Number(t.dr) === Number(t.cr), Number(t.dr) !== Number(t.cr) ? `${period} 借貸不平衡（借 ${t.dr}／貸 ${t.cr}）` : `借貸各 ${Number(t.dr)}`);
 
   // ── 提醒項目 ──
-  const { rows: [sp] } = await client.query(
-    `SELECT count(*)::int AS n, COALESCE(SUM(amount), 0)::bigint AS amt FROM prem_suspense WHERE status = '未沖銷' AND rcv_date <= $1`, [daysBefore(lastDay, 30)]);
-  add('warn', 'suspense', '暫收保費沒有超過 30 天未沖銷', !sp.n, sp.n ? `${sp.n} 筆、${Number(sp.amt)} 元超過 30 天未沖銷` : '', 'query');
+  for (const w of await S.closeWarnings(client, lastDay, daysBefore)) add('warn', w.key, w.title, w.ok, w.detail, w.tab);
   const aged = async (kind, days, label) => {
     const sl = await subledger(kind, lastDay, client);
     const over = sl.items.filter((x) => x.balance > 0 && x.age_days > days);
@@ -479,7 +505,7 @@ async function closeChecks(client, period) {
   const prevStart = (() => { const [y, m] = period.split('-').map(Number); return m === 1 ? `${y - 1}-12-01` : `${y}-${String(m - 1).padStart(2, '0')}-01`; })();
   const { rows: missing } = await client.query(
     `SELECT a.code, a.name FROM gl_accounts a
-      WHERE a.code BETWEEN '6101' AND '6199' AND a.code NOT IN ('6112', '6114', '6115')
+      WHERE a.code BETWEEN '6101' AND '6199' AND a.code NOT IN ('6112', '6114', '6115', '6122')
         AND EXISTS (SELECT 1 FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
                      WHERE l.account_code = a.code AND v.status = ANY($3) AND v.vdate >= $1 AND v.vdate < $2)
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
@@ -684,7 +710,7 @@ async function getLedger(id) {
 
 async function listSuspense(from, to) {
   return (await q(
-    `SELECT s.*, t.voucher_no FROM prem_suspense s LEFT JOIN bank_txn t ON t.id = s.bank_txn_id
+    `SELECT s.*, t.voucher_no FROM ao_prem_suspense s LEFT JOIN bank_txn t ON t.id = s.bank_txn_id
       WHERE s.rcv_date BETWEEN $1 AND $2 ORDER BY s.rcv_no`, [from, to])).map(trimRow);
 }
 
@@ -2255,7 +2281,7 @@ async function financialStatements(period) {
 }
 
 module.exports = {
-  DbError, getPool, taipeiToday, periodOf,
+  DbError, getPool, taipeiToday, periodOf, susp: S,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
   listPeriods, closePeriod, trialBalance, subledger,
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,

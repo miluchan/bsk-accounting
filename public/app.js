@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', SUSPIN: '立暫收', SMATCH: '暫收沖銷', SREFUND: '溢收退款', CSETTLE: '信用卡撥款', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -57,6 +57,7 @@
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
+    if (b.dataset.tab === 'susp' && !b.dataset.loaded) { b.dataset.loaded = '1'; initSusp(); }
     if (b.dataset.tab === 'ri' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiMaster(); }
     if (b.dataset.tab === 'ristmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiStmts(); }
     if (b.dataset.tab === 'manual' && !b.dataset.loaded) { b.dataset.loaded = '1'; initManual(); }
@@ -1427,6 +1428,203 @@
       const r = await get('ledger', { id: e.target.dataset.id });
       modal(`帳款 ${r.ipolicy1}`, `<div class="kv">${Object.entries(r).map(([k, v]) => `<div><span>${esc(k)}</span>${esc(v)}</div>`).join('')}</div>`);
     } catch (err) { toast(err.message, true); }
+  });
+
+  // ═════════ 暫收管理 ═════════
+  const SRC = { 1: '現金／臨櫃', 2: '匯款／虛擬帳號', 3: '信用卡', 4: '電子支付', 5: '通路代收', 6: '支票', 7: '保經整批匯款' };
+  const ago = (days) => new Date(Date.parse(today) - days * 86400000).toISOString().slice(0, 10);
+  let slRows = [];
+  function initSusp() {
+    $('spDate').value = roc(today); $('slFrom').value = roc(ago(180)); $('slTo').value = roc(today);
+    $('cpDate').value = roc(today); $('csFrom').value = roc(monthStart); $('csTo').value = roc(today);
+    loadSusp().catch((e) => toast(e.message, true));
+    loadCardPending().catch((e) => toast(e.message, true));
+    loadSettles().catch((e) => toast(e.message, true));
+  }
+  $('spSrc').onchange = () => document.querySelectorAll('.sp-card').forEach((x) => x.classList.toggle('hidden', $('spSrc').value !== '3'));
+  const matchMsg = (d) => (d.matched ? `已自動沖銷 ${(d.policies || []).join('、')}` : `列待人工：${d.note || ''}`);
+  $('btnSpReg').onclick = (e) => busy(e.target, async () => {
+    const d = await post({ op: 'suspreg', rcv_date: $('spDate').value, src_type: $('spSrc').value, amount: $('spAmt').value.replace(/,/g, ''),
+      payer: $('spPayer').value, match_key: $('spKey').value, note: $('spNote').value, acquirer: $('spAcq').value, auth_code: $('spAuth').value, card_last4: $('spLast4').value });
+    toast(`已立暫收 ${d.rcv_no}；${matchMsg(d)}`, !d.matched);
+    ['spAmt', 'spPayer', 'spKey', 'spNote', 'spAuth', 'spLast4'].forEach((k) => { $(k).value = ''; });
+    await Promise.all([loadSusp(), $('spSrc').value === '3' ? loadCardPending() : null]);
+  });
+  $('btnSpImp').onclick = () => {
+    modal('批次匯入暫收', `<p class="hint">每行一筆，逗號或 Tab 分隔（可直接從 Excel 貼上）；第一行若是標題會略過。一次最多 300 筆，全部檢查通過才寫入。</p>
+      <p class="mono" style="font-size:12.5px;background:#f6f3f1;padding:8px;border-radius:4px">入帳日,來源別,金額,繳款人,比對鍵,備註,收單行,授權碼,卡號末四碼<br>${roc(today)},2,12500,王小明,PF11512200001,<br>${roc(today)},3,3000,陳大華,Q12345,,中國信託,123456,4321</p>
+      <p class="hint">來源別：1 現金　2 匯款／虛擬帳號　3 信用卡　7 保經整批匯款（4 電子支付、5 通路代收尚未簽約，6 支票待票據管理）。入帳日可用民國 7 碼或 YYYY-MM-DD。</p>
+      <textarea id="impText" rows="10" style="width:100%;font-family:Consolas,monospace"></textarea>
+      <div class="form-actions"><button type="button" id="impCancel">取消</button><button type="button" id="impOk" class="primary">匯入</button></div>`, true);
+    $('impCancel').onclick = () => $('modal').classList.add('hidden');
+    $('impOk').onclick = (ev) => busy(ev.target, async () => {
+      const d = await post({ op: 'suspimport', text: $('impText').value });
+      $('modal').classList.add('hidden');
+      toast(`已匯入 ${d.count} 筆，自動沖銷 ${d.matched} 筆${d.count - d.matched ? `，${d.count - d.matched} 筆待人工` : ''}`);
+      await Promise.all([loadSusp(), loadCardPending()]);
+    });
+  };
+
+  async function loadSusp() {
+    slRows = await get('susplist', { from: $('slFrom').value, to: $('slTo').value, status: $('slStatus').value, src: $('slSrc').value, kw: $('slKw').value.trim() });
+    const live = slRows.filter((r) => r.status !== '作廢');
+    const sumOf = (f) => live.filter(f).reduce((t, r) => t + r.balance, 0);
+    $('slSum').innerHTML = slRows.length ? `<div class="card"><small>筆數</small><b>${num(slRows.length)}</b></div>
+      <div class="card"><small>入帳金額</small><b>${num(live.reduce((t, r) => t + r.amount, 0))}</b></div>
+      <div class="card"><small>暫收餘額</small><b>${num(sumOf(() => true))}</b></div>
+      <div class="card"><small>待人工</small><b class="${live.some((r) => r.status === '待人工') ? 'bad' : ''}">${num(live.filter((r) => r.status === '待人工').length)} 筆</b></div>
+      <div class="card"><small>溢收待退</small><b>${num(sumOf((r) => r.status === '溢收待退'))}</b></div>` : '';
+    $('slOut').innerHTML = slRows.length ? `<div class="wrap"><table class="t"><thead><tr><th>收費單號</th><th>入帳日</th><th>來源</th><th>繳款人</th><th>比對鍵</th>
+      <th class="n">金額</th><th class="n">已沖銷</th><th class="n">已退款</th><th class="n">餘額</th><th>狀態</th><th>立暫收傳票</th><th></th></tr></thead><tbody>
+      ${slRows.map((r, i) => `<tr${r.status === '作廢' ? ' class="muted"' : ''}><td class="mono">${esc(r.rcv_no)}</td><td>${rocShow(r.rcv_date)}</td>
+        <td>${esc(SRC[r.src] || '')}${r.src === '3' && r.card_last4 ? `<br><small>末四碼 ${esc(r.card_last4)}</small>` : ''}</td>
+        <td>${esc(r.payer)}${r.note ? `<br><small>${esc(r.note)}</small>` : ''}</td><td class="mono">${esc(r.match_key || r.ref_no)}</td>
+        <td class="n money">${num(r.amount)}</td><td class="n">${nz(r.matched_amt)}</td><td class="n">${nz(r.refund_amt)}</td><td class="n money"><b>${nz(r.balance)}</b></td>
+        <td>${r.auto ? tag('自動') + '<br><small>線上繳費入帳即沖銷</small>' : tag(r.status)}${r.match_note && r.balance ? `<br><small class="warn">${esc(r.match_note)}</small>` : ''}</td>
+        <td class="mono">${r.in_voucher ? `<a href="#" class="slV" data-no="${esc(r.in_voucher)}">${esc(r.in_voucher)}</a>` : r.auto || r.status === '作廢' ? '' : '<small>待開立</small>'}</td>
+        <td>${r.auto ? '' : `<button class="small ${['待人工', '未沖銷', '部分沖銷', '溢收待退'].includes(r.status) ? 'primary' : ''} slGo" data-i="${i}">${['待人工', '未沖銷', '部分沖銷', '溢收待退'].includes(r.status) ? '處理' : '明細'}</button>`}</td></tr>`).join('')}
+      </tbody></table></div>` : empty('查無暫收資料');
+  }
+  $('btnSl').onclick = (e) => busy(e.target, loadSusp);
+  $('btnSlAuto').onclick = (e) => busy(e.target, async () => {
+    const d = await post({ op: 'suspauto' });
+    toast(`比對 ${d.checked} 筆，自動沖銷 ${d.matched} 筆${d.held.length ? `，${d.held.length} 筆仍待人工` : ''}`);
+    await loadSusp();
+  });
+  $('btnSlCsv').onclick = () => csv(`暫收清單_${roc(today)}.csv`, [['收費單號', '入帳日', '來源', '繳款人', '比對鍵', '金額', '已沖銷', '已退款', '餘額', '狀態', '說明', '立暫收傳票'],
+    ...slRows.map((r) => [r.rcv_no, roc(r.rcv_date), SRC[r.src] || '', r.payer, r.match_key || r.ref_no, r.amount, r.matched_amt, r.refund_amt, r.balance, r.auto ? '自動沖銷' : r.status, r.match_note, r.in_voucher || ''])]);
+  $('slOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.classList.contains('slV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (t.classList.contains('slGo')) openSusp(slRows[Number(t.dataset.i)].id).catch((err) => toast(err.message, true));
+  });
+
+  /** 暫收明細／處理（沖銷、退款、作廢） */
+  async function openSusp(id) {
+    const s = await get('susp', { id });
+    const live = ['待人工', '未沖銷', '部分沖銷', '溢收待退'].includes(s.status) && s.balance > 0;
+    const vlink = (no) => (no ? `<a href="#" class="mV mono" data-no="${esc(no)}">${esc(no)}</a>` : '<small>待開立</small>');
+    const ms = s.matches.map((m) => `<tr${m.status === '作廢' ? ' class="muted"' : ''}><td>${m.kind === 'M' ? '沖銷' : '退款'}</td><td>${rocShow(m.match_date)}</td>
+      <td class="mono">${m.kind === 'M' ? `${esc(m.ipolicy1)}${m.iendorse ? `<br><small>批單 ${esc(m.iendorse)}</small>` : ''}` : `${esc(m.refund_no)}<br><small>${esc(m.payee_name)}${m.pay_cond === '3' ? ` ${esc(m.payee_bank)} ${esc(maskAcct(m.payee_account))}` : ''}</small>`}</td>
+      <td class="n money">${num(m.amount)}</td><td>${m.diff_type ? `<span class="warn">${esc(m.diff_type)}</span>` : ''}</td><td>${tag(m.status)}${m.void_reason ? `<br><small>${esc(m.void_reason)}</small>` : ''}</td>
+      <td>${m.status === '有效' ? vlink(m.voucher_no) : ''}</td>
+      <td>${m.status === '有效' && !m.voucher_no ? `<button class="small danger mUndo" data-id="${m.id}" data-k="${m.kind}">取消</button>` : ''}</td></tr>`).join('');
+    modal(`暫收　${s.rcv_no}`, `<div class="kv">
+        <div><span>入帳日</span>${rocShow(s.rcv_date)}</div><div><span>來源</span>${esc(SRC[s.src] || '')}</div><div><span>繳款人</span>${esc(s.payer)}</div>
+        <div><span>比對鍵</span><span class="mono">${esc(s.match_key || s.ref_no)}</span></div><div><span>金額</span><b>${num(s.amount)}</b></div><div><span>餘額</span><b class="money">${num(s.balance)}</b></div>
+        <div><span>狀態</span>${tag(s.status)}</div><div><span>立暫收傳票</span>${s.in_voucher ? vlink(s.in_voucher) : s.status === '作廢' ? '' : '<small>待開立</small>'}</div>
+        ${s.src === '3' ? `<div><span>信用卡</span>${esc(s.acquirer || '')} ${s.card_last4 ? `末四碼 ${esc(s.card_last4)}` : ''}${s.settle_no ? `<br><small>撥款 ${esc(s.settle_no)}</small>` : '<br><small>未撥款</small>'}</div>` : ''}
+        ${s.match_note && s.balance ? `<div style="grid-column:1/-1"><span>比對結果</span><span class="warn">${esc(s.match_note)}</span></div>` : ''}
+        ${s.void_reason ? `<div style="grid-column:1/-1"><span>作廢原因</span>${esc(s.void_reason)}</div>` : ''}</div>
+      ${ms ? `<div class="wrap"><table class="t"><thead><tr><th>類別</th><th>日期</th><th>保單／退款單</th><th class="n">金額</th><th>差額</th><th>狀態</th><th>傳票</th><th></th></tr></thead><tbody>${ms}</tbody></table></div>` : ''}
+      ${live && s.status !== '溢收待退' ? `<h3 class="sec">沖銷</h3>
+        <div class="bar"><label>帳款 <input id="mKw" value="${esc(s.match_key || s.ref_no || '')}" placeholder="保單號碼／被保險人／報價單號" style="width:220px"></label>
+          <button type="button" id="mFind">查詢未收帳款</button><label>沖銷日 <input id="mDate" class="d7" maxlength="7" inputmode="numeric" value="${roc(today)}"></label></div>
+        <div id="mLed"></div>` : ''}
+      ${s.status === '溢收待退' && s.balance > 0 ? `<h3 class="sec">退款</h3><div class="form">
+          <label class="r" for="fAmt">退款金額</label><input id="fAmt" inputmode="numeric" value="${s.balance}">
+          <label class="r" for="fPayee">受款人</label><input id="fPayee" maxlength="60" value="${esc(s.payer)}">
+          <label class="r">退款方式</label><div class="radios"><label><input type="radio" name="fCond" value="3" checked> 匯款</label><label><input type="radio" name="fCond" value="1"> 現金</label><label><input type="radio" name="fCond" value="4"> 刷退</label></div>
+          <label class="r f3" for="fBank">受款銀行代碼</label><input class="f3" id="fBank" maxlength="7" inputmode="numeric">
+          <label class="r f3" for="fAcct">受款帳號</label><input class="f3" id="fAcct" maxlength="20" inputmode="numeric">
+          <label class="r" for="fDate">退款日</label><input id="fDate" class="d7" maxlength="7" inputmode="numeric" value="${roc(today)}">
+          <label class="r" for="fMemo">備註</label><input id="fMemo" maxlength="100"></div>
+        <div class="form-actions"><button type="button" id="fGo" class="primary">確認退款</button></div>` : ''}
+      <div class="sp-actions">
+        ${live && s.status !== '溢收待退' ? '<button type="button" id="aOver">轉溢收待退</button>' : ''}
+        ${s.status === '溢收待退' ? '<button type="button" id="aClear">取消溢收待退（改回沖銷）</button>' : ''}
+        ${['待人工', '未沖銷'].includes(s.status) && !s.matched_amt && !s.refund_amt && !s.in_voucher && !s.settle_id ? '<button type="button" id="aVoid" class="danger">作廢暫收</button>' : ''}
+      </div>`, true);
+    const reopen = async () => { await openSusp(id); await loadSusp(); };
+    $('mBody').querySelectorAll('.mV').forEach((a) => a.addEventListener('click', (ev) => { ev.preventDefault(); openVoucher(a.dataset.no); }));
+    $('mBody').querySelectorAll('.mUndo').forEach((b) => b.addEventListener('click', () => {
+      const reason = prompt(b.dataset.k === 'M' ? '取消沖銷：帳款回到未收（佣金回未收費）。請輸入原因：' : '取消退款：刪除銀存支出，暫收回溢收待退。請輸入原因：');
+      if (!reason || !reason.trim()) return;
+      busy(b, async () => { await post({ op: b.dataset.k === 'M' ? 'suspunmatch' : 'susprefundcancel', id: Number(b.dataset.id), reason }); toast('已取消'); await reopen(); });
+    }));
+    if ($('aOver')) $('aOver').onclick = (ev) => busy(ev.target, async () => { await post({ op: 'susphold', id, mode: 'over' }); toast('已轉溢收待退'); await reopen(); });
+    if ($('aClear')) $('aClear').onclick = (ev) => busy(ev.target, async () => { await post({ op: 'susphold', id, mode: 'clear' }); await reopen(); });
+    if ($('aVoid')) $('aVoid').onclick = (ev) => {
+      const reason = prompt(`作廢暫收 ${s.rcv_no}\n會一併刪除銀存收入。請輸入原因：`);
+      if (!reason || !reason.trim()) return;
+      busy(ev.target, async () => { await post({ op: 'suspvoid', id, reason }); toast(`${s.rcv_no} 已作廢`); $('modal').classList.add('hidden'); await loadSusp(); });
+    };
+    if ($('fGo')) {
+      const sync = () => { const c = document.querySelector('input[name=fCond]:checked').value; document.querySelectorAll('.f3').forEach((x) => x.classList.toggle('hidden', c !== '3')); };
+      document.querySelectorAll('input[name=fCond]').forEach((x) => x.addEventListener('change', sync));
+      $('fGo').onclick = (ev) => busy(ev.target, async () => {
+        const d = await post({ op: 'susprefund', susp_id: id, amount: $('fAmt').value.replace(/,/g, ''), payee_name: $('fPayee').value, pay_cond: document.querySelector('input[name=fCond]:checked').value,
+          payee_bank: $('fBank').value, payee_account: $('fAcct').value, pay_date: $('fDate').value, memo: $('fMemo').value });
+        toast(`已退款，退款單號 ${d.refund_no}`); await reopen();
+      });
+    }
+    if ($('mFind')) {
+      let led = [];
+      const total = () => [...document.querySelectorAll('.alloc')].reduce((t, x) => t + (Number(x.value.replace(/,/g, '')) || 0), 0);
+      const showTotal = () => { const t = total(); $('mTot').innerHTML = `本次沖銷 <b>${num(t)}</b>／暫收餘額 ${num(s.balance)}${t > s.balance ? ' <span class="bad">超過餘額</span>' : t && t < s.balance ? `（沖銷後餘額 ${num(s.balance - t)}）` : ''}`; };
+      const find = async () => {
+        led = await get('suspledgers', { kw: $('mKw').value.trim() });
+        let left = s.balance;
+        $('mLed').innerHTML = led.length ? `<div class="wrap"><table class="t"><thead><tr><th>保單號碼</th><th>批單</th><th>被保險人</th><th>出單日</th><th class="n">保費</th><th class="n">已沖</th><th class="n">未收</th><th class="n">本次沖銷</th></tr></thead><tbody>
+          ${led.map((l, i) => { const a = Math.max(0, Math.min(l.remain, left)); left -= a; return `<tr><td class="mono">${esc(l.ipolicy1)}</td><td class="mono">${esc(l.iendorse)}</td><td>${esc(l.nassured)}</td><td>${rocShow(l.dplyend)}</td>
+            <td class="n">${num(l.mprem_nt)}</td><td class="n">${nz(l.done)}</td><td class="n money">${num(l.remain)}</td><td class="n"><input class="alloc" data-i="${i}" inputmode="numeric" value="${a || ''}"></td></tr>`; }).join('')}
+          </tbody></table></div><div class="bar" style="margin-top:8px"><span id="mTot"></span><button type="button" id="mGo" class="primary">確認沖銷</button></div>
+          <p class="hint">沖銷金額小於未收＝短收（帳款維持未收，等補繳後再沖）；暫收沖完仍有餘額＝部分沖銷，可再沖其他保單或轉溢收待退。</p>` : empty('查無未收帳款');
+        if (!led.length) return;
+        document.querySelectorAll('.alloc').forEach((x) => x.addEventListener('input', showTotal));
+        showTotal();
+        $('mGo').onclick = (ev) => busy(ev.target, async () => {
+          const items = [...document.querySelectorAll('.alloc')].map((x) => ({ ledger_id: led[Number(x.dataset.i)].id, amount: Number(x.value.replace(/,/g, '')) || 0 })).filter((x) => x.amount);
+          const d = await post({ op: 'suspmatch', susp_id: id, match_date: $('mDate').value, items });
+          toast(`已沖銷 ${num(d.matched)} 元，暫收狀態：${d.status}`); await reopen();
+        });
+      };
+      $('mFind').onclick = (ev) => busy(ev.target, find);
+      if ($('mKw').value) find().catch((err) => toast(err.message, true));
+    }
+  }
+
+  // 信用卡撥款
+  let cpRows = [];
+  async function loadCardPending() {
+    cpRows = await get('cardpending');
+    $('cpOut').innerHTML = cpRows.length ? `<div class="wrap"><table class="t"><thead><tr><th class="c"><input type="checkbox" id="cpAll"></th><th>收費單號</th><th>入帳日</th><th>繳款人</th><th>收單行</th><th>授權碼</th><th>末四碼</th><th class="n">金額</th><th>立暫收傳票</th></tr></thead><tbody>
+      ${cpRows.map((r, i) => `<tr><td class="c">${r.in_voucher ? `<input type="checkbox" class="cpChk" data-i="${i}">` : ''}</td><td class="mono">${esc(r.rcv_no)}</td><td>${rocShow(r.rcv_date)}</td><td>${esc(r.payer)}</td>
+        <td>${esc(r.acquirer || '')}</td><td class="mono">${esc(r.auth_code || '')}</td><td class="mono">${esc(r.card_last4 || '')}</td><td class="n money">${num(r.amount)}</td>
+        <td class="mono">${r.in_voucher ? esc(r.in_voucher) : '<small class="warn">待開立（先開傳票才能撥款）</small>'}</td></tr>`).join('')}</tbody></table></div>` : empty('沒有待撥款的信用卡暫收');
+    const sync = () => { const sel = [...document.querySelectorAll('.cpChk:checked')].map((x) => cpRows[Number(x.dataset.i)]);
+      const g = sel.reduce((t, r) => t + r.amount, 0); const fee = Number($('cpFee').value.replace(/,/g, '')) || 0;
+      $('cpSel').textContent = sel.length ? `勾選 ${sel.length} 筆，撥款總額 ${num(g)}，實撥 ${num(g - fee)}` : ''; };
+    document.querySelectorAll('.cpChk').forEach((x) => x.addEventListener('change', sync));
+    $('cpFee').oninput = sync;
+    if ($('cpAll')) $('cpAll').onchange = (e) => { document.querySelectorAll('.cpChk').forEach((x) => { x.checked = e.target.checked; }); sync(); };
+    sync();
+  }
+  $('btnCpLoad').onclick = (e) => busy(e.target, loadCardPending);
+  $('btnCpGo').onclick = (e) => busy(e.target, async () => {
+    const ids = [...document.querySelectorAll('.cpChk:checked')].map((x) => cpRows[Number(x.dataset.i)].id);
+    if (!ids.length) throw new Error('請勾選要撥款的信用卡暫收');
+    const d = await post({ op: 'cardsettle', ids, settle_date: $('cpDate').value, fee: $('cpFee').value.replace(/,/g, '') || 0, acquirer: $('cpAcq').value });
+    toast(`已登錄撥款 ${d.settle_no}，實撥 ${num(d.net)} 元`);
+    $('cpFee').value = '0';
+    await Promise.all([loadCardPending(), loadSettles(), loadSusp()]);
+  });
+  async function loadSettles() {
+    const rows = await get('cardsettles', { from: $('csFrom').value, to: $('csTo').value });
+    $('csOut').innerHTML = rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>撥款單號</th><th>撥款日</th><th>收單行</th><th class="n">筆數</th><th class="n">撥款總額</th><th class="n">手續費</th><th class="n">實撥</th><th>狀態</th><th>傳票</th><th></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr${r.status === '作廢' ? ' class="muted"' : ''}><td class="mono">${esc(r.settle_no)}</td><td>${rocShow(r.settle_date)}</td><td>${esc(r.acquirer)}</td><td class="n">${r.cnt}</td>
+        <td class="n money">${num(r.gross)}</td><td class="n">${nz(r.fee)}</td><td class="n money">${num(r.net)}</td><td>${tag(r.status)}</td>
+        <td class="mono">${r.voucher_no ? `<a href="#" class="csV" data-no="${esc(r.voucher_no)}">${esc(r.voucher_no)}</a>` : r.status === '有效' ? '<small>待開立</small>' : ''}</td>
+        <td>${r.status === '有效' && !r.voucher_no ? `<button class="small danger csUndo" data-id="${r.id}" data-no="${esc(r.settle_no)}">取消</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : empty('查無撥款紀錄');
+  }
+  $('btnCs').onclick = (e) => busy(e.target, loadSettles);
+  $('csOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.classList.contains('csV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (!t.classList.contains('csUndo')) return;
+    const reason = prompt(`取消撥款 ${t.dataset.no}\n會刪除銀存收入，信用卡暫收回到待撥款。請輸入原因：`);
+    if (!reason || !reason.trim()) return;
+    busy(t, async () => { await post({ op: 'cardunsettle', id: Number(t.dataset.id), reason }); toast(`${t.dataset.no} 已取消`); await Promise.all([loadCardPending(), loadSettles()]); });
   });
 
   // ═════════ 登入（由產險系統選單帶 ?sso= 進入） ═════════

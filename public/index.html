@@ -18,6 +18,7 @@
 <nav class="tabs" role="tablist">
   <button role="tab" data-tab="create" class="on">傳票開立</button>
   <button role="tab" data-tab="vouchers">傳票管理</button>
+  <button role="tab" data-tab="susp">暫收管理</button>
   <button role="tab" data-tab="pay">理賠付款</button>
   <button role="tab" data-tab="refund">退保費</button>
   <button role="tab" data-tab="comm">佣金</button>
@@ -61,6 +62,59 @@
     </div>
     <p class="hint">已開立 → 過帳後才列入科目餘額表。未過帳可「作廢」（來源放回待開立）；已過帳只能「沖正」（開一張今天的沖正傳票，來源放回待開立後重開）。</p>
     <div id="vOut"></div>
+  </section>
+
+  <!-- 暫收管理 -->
+  <section id="tab-susp" class="panel hidden">
+    <h3 class="sec">立暫收 <small class="hint">錢進銀行就立暫收、記銀存；有比對鍵會自動比對保費帳款，金額相符直接沖銷，不符的列「待人工」由人工決定</small></h3>
+    <div class="bar wrapbar">
+      <label>入帳日 <input id="spDate" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>來源別 <select id="spSrc">
+        <option value="2">2 匯款／虛擬帳號</option><option value="1">1 現金／臨櫃</option><option value="3">3 信用卡</option><option value="7">7 保經整批匯款</option>
+        <option value="4" disabled>4 電子支付（尚未簽約）</option><option value="5" disabled>5 通路代收（尚未簽約）</option><option value="6" disabled>6 支票（待票據管理）</option></select></label>
+      <label>金額 <input id="spAmt" class="amt" inputmode="numeric" style="width:110px;text-align:right"></label>
+      <label>繳款人 <input id="spPayer" maxlength="120" style="width:150px"></label>
+      <label>比對鍵 <input id="spKey" maxlength="40" placeholder="繳費單號／保單號碼／報價單號" style="width:210px"></label>
+      <label class="sp-card hidden">收單行 <input id="spAcq" maxlength="20" style="width:100px"></label>
+      <label class="sp-card hidden">授權碼 <input id="spAuth" maxlength="12" style="width:90px"></label>
+      <label class="sp-card hidden">卡號末四碼 <input id="spLast4" maxlength="4" inputmode="numeric" style="width:60px"></label>
+      <label>備註 <input id="spNote" maxlength="100" style="width:160px"></label>
+      <button type="button" id="btnSpReg" class="primary">立暫收</button>
+      <button type="button" id="btnSpImp">批次匯入…</button>
+    </div>
+
+    <h3 class="sec">暫收清單</h3>
+    <div class="bar">
+      <label>入帳日 <input id="slFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="slTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>狀態 <select id="slStatus"><option value="未結清">未結清</option><option value="">全部</option><option>未沖銷</option><option>待人工</option><option>部分沖銷</option>
+        <option>溢收待退</option><option>已沖銷</option><option>已退款</option><option>作廢</option></select></label>
+      <label>來源 <select id="slSrc"><option value="">全部</option><option value="1">現金</option><option value="2">匯款</option><option value="3">信用卡</option><option value="7">保經整批</option></select></label>
+      <label>關鍵字 <input id="slKw" placeholder="收費單號／繳款人／比對鍵" style="width:170px"></label>
+      <button type="button" id="btnSl">查詢</button>
+      <button type="button" id="btnSlAuto">未結清全部自動比對</button>
+      <button type="button" id="btnSlCsv">匯出 CSV</button>
+    </div>
+    <p class="hint">短收、溢收一律不自動處理：短收可先部分沖銷、等補繳；溢收先「轉溢收待退」再退款。已開傳票的沖銷、退款要先作廢或沖正傳票才能取消。</p>
+    <div id="slSum" class="summary"></div>
+    <div id="slOut"></div>
+
+    <h3 class="sec">信用卡撥款 <small class="hint">立暫收傳票開立後才能登錄撥款；暫收以保費全額立帳，撥款時再認列手續費</small></h3>
+    <div class="bar">
+      <label>撥款日 <input id="cpDate" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>收單行 <input id="cpAcq" maxlength="20" style="width:110px"></label>
+      <label>手續費 <input id="cpFee" inputmode="numeric" value="0" style="width:90px;text-align:right"></label>
+      <button type="button" id="btnCpLoad">重新整理</button>
+      <button type="button" id="btnCpGo" class="primary">勾選的登錄撥款</button>
+      <span id="cpSel" class="hint"></span>
+    </div>
+    <div id="cpOut"></div>
+    <div class="bar" style="margin-top:10px">
+      <label>撥款紀錄 撥款日 <input id="csFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="csTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnCs">查詢</button>
+    </div>
+    <div id="csOut"></div>
   </section>
 
   <!-- 理賠付款 -->
@@ -306,7 +360,7 @@
   <section id="tab-query" class="panel hidden">
     <div class="bar">
       <label>資料 <select id="qKind">
-        <option value="ledger">帳款檔</option><option value="suspense">暫收保費</option>
+        <option value="ledger">帳款檔</option><option value="suspense">暫收保費（全部）</option>
         <option value="bank">銀行存款明細</option><option value="claims">理賠帳款</option></select></label>
       <label class="q-ledger">關鍵字 <input id="qKw" placeholder="保單號碼／被保險人"></label>
       <label class="q-ledger">收費 <select id="qRcv"><option value="">全部</option><option value="N">未收</option><option value="P">已收</option></select></label>

@@ -218,6 +218,10 @@ const VTYPES = {
   MANUAL: { kind: '轉帳傳票', label: '人工傳票' },
   OPEN: { kind: '轉帳傳票', label: '開帳' },
   RISET: { kind: '轉帳傳票', label: '再保帳單結算' },
+  SUSPIN: { kind: '收入傳票', label: '立暫收' },
+  SMATCH: { kind: '轉帳傳票', label: '暫收沖銷' },
+  SREFUND: { kind: '支出傳票', label: '溢收退款' },
+  CSETTLE: { kind: '收入傳票', label: '信用卡撥款' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 

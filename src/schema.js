@@ -459,4 +459,127 @@ CREATE TABLE IF NOT EXISTS gl_close_check (            -- 月結檢核清單（�
   at         TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS gl_close_check_x1 ON gl_close_check (period);
+
+-- ═════════ 第五階段：暫收管理（v1.11）═════════
+-- 暫收主檔改名 ao_prem_suspense；舊名 prem_suspense 保留為檢視表（舊版住火程式仍可寫入）
+DO $$
+BEGIN
+  IF to_regclass('public.ao_prem_suspense') IS NULL THEN
+    IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = 'prem_suspense' AND c.relkind = 'r') THEN
+      ALTER TABLE prem_suspense RENAME TO ao_prem_suspense;
+    ELSE
+      CREATE TABLE ao_prem_suspense (
+        id          BIGSERIAL   PRIMARY KEY,
+        rcv_no      VARCHAR(12) NOT NULL UNIQUE,
+        rcv_date    DATE        NOT NULL,
+        source      VARCHAR(20) NOT NULL,
+        ref_no      VARCHAR(40) NOT NULL DEFAULT '',
+        payer       VARCHAR(120) NOT NULL DEFAULT '',
+        amount      NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+        pay_cond    VARCHAR(1)  NOT NULL DEFAULT '',
+        status      VARCHAR(4)  NOT NULL DEFAULT '未沖銷',
+        matched_at  TIMESTAMPTZ,
+        bank_txn_id BIGINT,
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE INDEX prem_suspense_x1 ON ao_prem_suspense (rcv_date, status);
+    END IF;
+  END IF;
+  IF to_regclass('public.prem_suspense') IS NULL THEN
+    CREATE VIEW prem_suspense AS
+      SELECT id, rcv_no, rcv_date, source, ref_no, payer, amount, pay_cond, status, matched_at, bank_txn_id, created_at FROM ao_prem_suspense;
+  END IF;
+END $$;
+-- 狀態：未沖銷 / 待人工（自動比對不成功）/ 部分沖銷 / 已沖銷 / 溢收待退 / 已退款 / 作廢
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS src_type    CHAR(1)       NOT NULL DEFAULT '';  -- 來源別 1 現金 2 匯款／虛擬帳號 3 信用卡 4 電子支付 5 通路代收 6 支票 7 保經整批
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS match_key   VARCHAR(40)   NOT NULL DEFAULT '';  -- 比對鍵（繳費單號／保單號碼）
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS bank_code   VARCHAR(8)    NOT NULL DEFAULT '';
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS matched_amt NUMERIC(14,0) NOT NULL DEFAULT 0;   -- 已沖銷金額
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS refund_amt  NUMERIC(14,0) NOT NULL DEFAULT 0;   -- 已退款金額
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS in_voucher  VARCHAR(16);                        -- 立暫收傳票
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS note        VARCHAR(100)  NOT NULL DEFAULT '';
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS match_note  VARCHAR(100)  NOT NULL DEFAULT '';  -- 自動比對未成功原因
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS created_by  VARCHAR(10)   NOT NULL DEFAULT '';
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS voided_at   TIMESTAMPTZ;
+ALTER TABLE ao_prem_suspense ADD COLUMN IF NOT EXISTS void_reason VARCHAR(100)  NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS ao_prem_suspense_x2 ON ao_prem_suspense (match_key);
+CREATE INDEX IF NOT EXISTS ao_prem_suspense_x3 ON ao_prem_suspense (in_voucher);
+
+-- 信用卡暫收明細（電子支付、通路代收明細表待簽約後再建）
+CREATE TABLE IF NOT EXISTS ao_susp_card (
+  susp_id    BIGINT      PRIMARY KEY,
+  acquirer   VARCHAR(20) NOT NULL DEFAULT '',            -- 收單銀行
+  auth_code  VARCHAR(12) NOT NULL DEFAULT '',            -- 授權碼
+  card_last4 VARCHAR(4)  NOT NULL DEFAULT '',            -- 卡號末四碼（不存完整卡號）
+  settle_id  BIGINT                                      -- 撥款批次 ao_card_settle
+);
+CREATE INDEX IF NOT EXISTS ao_susp_card_x1 ON ao_susp_card (settle_id);
+
+-- 沖銷明細：M 沖銷保費帳款（一筆暫收可沖多張、一張可由多筆暫收沖）；R 溢收退款
+CREATE TABLE IF NOT EXISTS ao_susp_match (
+  id            BIGSERIAL     PRIMARY KEY,
+  susp_id       BIGINT        NOT NULL,
+  kind          CHAR(1)       NOT NULL CHECK (kind IN ('M', 'R')),
+  ledger_id     BIGINT,                                  -- 帳款檔 ao_plyedr_prem（M）
+  ipolicy1      VARCHAR(20)   NOT NULL DEFAULT '',
+  iendorse      VARCHAR(20)   NOT NULL DEFAULT '',
+  amount        NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+  match_date    DATE          NOT NULL,                  -- 沖銷日／退款日
+  diff_type     VARCHAR(4)    NOT NULL DEFAULT '',       -- 短收（沖銷後帳款仍有未收）
+  refund_no     VARCHAR(14)   NOT NULL DEFAULT '',       -- 退款單號 SR + 民國年月日 + 4 碼（R）
+  payee_name    VARCHAR(60)   NOT NULL DEFAULT '',
+  pay_cond      CHAR(1)       NOT NULL DEFAULT '',       -- 退款方式 1 現金 3 匯款 4 刷退
+  payee_bank    VARCHAR(7)    NOT NULL DEFAULT '',
+  payee_account VARCHAR(20)   NOT NULL DEFAULT '',
+  bank_txn_id   BIGINT,
+  voucher_no    VARCHAR(16),
+  status        VARCHAR(4)    NOT NULL DEFAULT '有效',   -- 有效 / 作廢
+  memo          VARCHAR(100)  NOT NULL DEFAULT '',
+  created_by    VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ   NOT NULL DEFAULT now(),
+  voided_at     TIMESTAMPTZ,
+  void_reason   VARCHAR(100)  NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ao_susp_match_x1 ON ao_susp_match (susp_id);
+CREATE INDEX IF NOT EXISTS ao_susp_match_x2 ON ao_susp_match (ledger_id);
+CREATE INDEX IF NOT EXISTS ao_susp_match_x3 ON ao_susp_match (match_date, status);
+
+-- 信用卡撥款（收單銀行撥入，扣手續費）
+CREATE TABLE IF NOT EXISTS ao_card_settle (
+  id          BIGSERIAL     PRIMARY KEY,
+  settle_no   VARCHAR(14)   NOT NULL UNIQUE,             -- CS + 民國年月日 + 4 碼
+  settle_date DATE          NOT NULL,
+  acquirer    VARCHAR(20)   NOT NULL DEFAULT '',
+  gross       NUMERIC(14,0) NOT NULL,
+  fee         NUMERIC(14,0) NOT NULL DEFAULT 0,
+  net         NUMERIC(14,0) NOT NULL,
+  bank_code   VARCHAR(8)    NOT NULL DEFAULT '',
+  bank_txn_id BIGINT,
+  voucher_no  VARCHAR(16),
+  status      VARCHAR(4)    NOT NULL DEFAULT '有效',
+  created_by  VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at  TIMESTAMPTZ   NOT NULL DEFAULT now(),
+  voided_at   TIMESTAMPTZ,
+  void_reason VARCHAR(100)  NOT NULL DEFAULT ''
+);
+
+-- 銀存明細來源（SUSP 立暫收、SREFUND 溢收退款、CSETTLE 信用卡撥款）
+ALTER TABLE bank_txn ADD COLUMN IF NOT EXISTS src_type VARCHAR(8) NOT NULL DEFAULT '';
+
+-- 科目：暫收保費、其他應收款－收款機構、手續費支出
+INSERT INTO gl_accounts (code, name, category, dc) VALUES
+  ('2183', '暫收保費', '負債', 'C'),
+  ('1143', '其他應收款－收款機構', '資產', 'D'),
+  ('6122', '手續費支出', '費用', 'D')
+ON CONFLICT (code) DO NOTHING;
+UPDATE gl_accounts SET fs_line = '應付款項' WHERE code = '2183' AND fs_line = '';
+UPDATE gl_accounts SET fs_line = '應收款項' WHERE code = '1143' AND fs_line = '';
+UPDATE gl_accounts SET fs_line = '業務、總務及管理費用' WHERE code = '6122' AND fs_line = '';
+UPDATE gl_accounts SET ctrl = TRUE WHERE code IN ('2183', '1143');
+INSERT INTO gl_account_map (map_key, account_code, note) VALUES
+  ('SUSP', '2183', '暫收保費'),
+  ('CARD_AR', '1143', '信用卡收款待撥款'),
+  ('BANK_FEE', '6122', '信用卡手續費')
+ON CONFLICT (map_key) DO NOTHING;
 `;

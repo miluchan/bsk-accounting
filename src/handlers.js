@@ -120,6 +120,36 @@ function agentInput(a) {
   return r;
 }
 
+/** 立暫收欄位檢查 */
+function suspInput(b, line) {
+  const at = line ? `第 ${line} 行：` : '';
+  const p = {
+    rcv_date: b.rcv_date ? isoDate(b.rcv_date) : null, src_type: txt(b.src_type, 1), amount: Number(String(b.amount ?? '').replace(/,/g, '')),
+    payer: txt(b.payer, 120), match_key: txt(b.match_key, 40), note: txt(b.note, 100),
+    acquirer: txt(b.acquirer, 20), auth_code: txt(b.auth_code, 12), card_last4: txt(b.card_last4, 4), line,
+  };
+  if (b.rcv_date && !p.rcv_date) throw new HttpError(400, `${at}入帳日格式錯誤（民國 7 碼）`);
+  if (!/^[1-7]$/.test(p.src_type)) throw new HttpError(400, `${at}來源別請填 1～7`);
+  if (!Number.isInteger(p.amount) || p.amount <= 0) throw new HttpError(400, `${at}金額需為正整數`);
+  if (!p.payer) throw new HttpError(400, `${at}請輸入繳款人`);
+  if (txt(b.card_last4, 40) && !/^\d{4}$/.test(txt(b.card_last4, 40))) throw new HttpError(400, `${at}卡號只存末四碼（4 位數字）`);
+  if (p.src_type !== '3') { p.acquirer = ''; p.auth_code = ''; p.card_last4 = ''; }
+  return p;
+}
+/** 批次匯入：每行 入帳日,來源別,金額,繳款人,比對鍵,備註[,收單行,授權碼,卡號末四碼] */
+function suspImport(text) {
+  const lines = String(text || '').split(/\r?\n/).map((l, i) => ({ l: l.trim(), i: i + 1 })).filter((x) => x.l);
+  if (lines.length && !/^\d/.test(lines[0].l)) lines.shift(); // 標題列
+  if (!lines.length) throw new HttpError(400, '沒有資料');
+  if (lines.length > 300) throw new HttpError(400, '一次最多匯入 300 筆');
+  return lines.map(({ l, i }) => {
+    const c = (l.includes('\t') ? l.split('\t') : l.split(',')).map((x) => x.trim().replace(/^"|"$/g, ''));
+    if (!isoDate(c[0])) throw new HttpError(400, `第 ${i} 行：入帳日格式錯誤（民國 7 碼或 YYYY-MM-DD）`);
+    return suspInput({ rcv_date: c[0], src_type: c[1], amount: c[2], payer: c[3], match_key: c[4], note: c[5], acquirer: c[6], auth_code: c[7], card_last4: c[8] }, i);
+  });
+}
+const ids = (v) => (Array.isArray(v) ? v : []).map(Number).filter((x) => Number.isInteger(x) && x > 0);
+
 const strip = (vs) => vs.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length }));
 
 const handlers = {
@@ -153,6 +183,14 @@ const handlers = {
    * GET  sub&kind=AR|AP&asof     子帳（應收保費依保單＋帳齡／應付賠款依賠款號碼）
    * GET  ledger[&kw&frcvpay&ftype] / ledger&id   帳款檔
    * GET  suspense|bank|claims&from&to            暫收保費、銀行存款明細、理賠帳款
+   * ── 暫收管理 ──
+   * GET  susplist&from&to[&status&src&kw] / susp&id / suspledgers&kw / cardpending / cardsettles&from&to
+   * POST { op:'suspreg', rcv_date, src_type, amount, payer, match_key, note, acquirer, auth_code, card_last4 }  立暫收（立即自動比對）
+   * POST { op:'suspimport', text }  批次匯入；{ op:'suspauto', ids? } 自動比對
+   * POST { op:'suspmatch', susp_id, match_date, items:[{ledger_id, amount}] } / { op:'suspunmatch', id, reason }
+   * POST { op:'susphold', id, mode:'over'|'clear' } / { op:'susprefund', susp_id, amount, pay_date, payee_name, pay_cond, payee_bank, payee_account }
+   * POST { op:'susprefundcancel', id, reason } / { op:'suspvoid', id, reason }
+   * POST { op:'cardsettle', ids, settle_date, fee, acquirer } / { op:'cardunsettle', id, reason }
    * POST { op:'create', from, to }               傳票開立
    * POST { op:'post', nos } | { op:'post', from, to }  過帳
    * POST { op:'void', no, reason }               作廢（未過帳）
@@ -243,6 +281,48 @@ const handlers = {
           if (body.pay_date && !f.pay_date) throw new HttpError(400, '退費日格式錯誤（民國 7 碼）');
           return ok(await db.createRefund(f, user.c));
         }
+        // ── 暫收管理 ──
+        case 'suspreg': return ok(await db.susp.register(suspInput(body), user.c));
+        case 'suspimport': return ok(await db.susp.importRows(suspImport(body.text), user.c));
+        case 'suspauto': return ok(await db.susp.autoMatch(ids(body.ids), user.c));
+        case 'suspmatch': {
+          const items = (Array.isArray(body.items) ? body.items : []).map((x) => ({ ledger_id: Number(x.ledger_id), amount: Number(x.amount) }))
+            .filter((x) => x.amount);
+          if (!items.length) throw new HttpError(400, '請輸入沖銷金額');
+          if (items.some((x) => !Number.isInteger(x.ledger_id) || !Number.isInteger(x.amount) || x.amount <= 0)) throw new HttpError(400, '沖銷金額需為正整數');
+          const day = body.match_date ? isoDate(body.match_date) : null;
+          if (body.match_date && !day) throw new HttpError(400, '沖銷日格式錯誤（民國 7 碼）');
+          return ok(await db.susp.manualMatch({ susp_id: Number(body.susp_id), day, items }, user.c));
+        }
+        case 'suspunmatch': return ok(await db.susp.cancelMatch(Number(body.id), txt(body.reason, 80), user.c));
+        case 'susphold': return ok(await db.susp.setHold(Number(body.id), body.mode === 'over' ? 'over' : 'clear'));
+        case 'susprefund': {
+          const f = { susp_id: Number(body.susp_id), amount: Number(body.amount), day: body.pay_date ? isoDate(body.pay_date) : null,
+            payee_name: txt(body.payee_name, 60), pay_cond: txt(body.pay_cond, 1), payee_bank: txt(body.payee_bank, 7),
+            payee_account: txt(body.payee_account, 20).replace(/[\s-]/g, ''), memo: txt(body.memo, 100) };
+          if (body.pay_date && !f.day) throw new HttpError(400, '退款日格式錯誤（民國 7 碼）');
+          if (!Number.isInteger(f.amount) || f.amount <= 0) throw new HttpError(400, '退款金額需為正整數');
+          if (!f.payee_name) throw new HttpError(400, '請輸入受款人');
+          if (!['1', '3', '4'].includes(f.pay_cond)) throw new HttpError(400, '退款方式請選 現金／匯款／刷退');
+          if (f.pay_cond === '3' && (!/^\d{3,7}$/.test(f.payee_bank) || !/^\d{6,16}$/.test(f.payee_account))) throw new HttpError(400, '匯款請輸入受款銀行代碼（3～7 碼）與帳號（6～16 碼）');
+          if (f.pay_cond !== '3') { f.payee_bank = ''; f.payee_account = ''; }
+          return ok(await db.susp.refund(f, user.c));
+        }
+        case 'susprefundcancel': return ok(await db.susp.cancelRefund(Number(body.id), txt(body.reason, 80), user.c));
+        case 'suspvoid': {
+          if (!txt(body.reason, 80)) throw new HttpError(400, '請輸入作廢原因');
+          return ok(await db.susp.voidSusp(Number(body.id), txt(body.reason, 80), user.c));
+        }
+        case 'cardsettle': {
+          const list = ids(body.ids);
+          if (!list.length) throw new HttpError(400, '請勾選要撥款的信用卡暫收');
+          const day = body.settle_date ? isoDate(body.settle_date) : null;
+          if (body.settle_date && !day) throw new HttpError(400, '撥款日格式錯誤（民國 7 碼）');
+          const fee = Number(body.fee || 0);
+          if (!Number.isInteger(fee) || fee < 0) throw new HttpError(400, '手續費需為 0 或正整數');
+          return ok(await db.susp.cardSettle({ ids: list, day, fee, acquirer: txt(body.acquirer, 20) }, user.c));
+        }
+        case 'cardunsettle': return ok(await db.susp.cardUnsettle(Number(body.id), txt(body.reason, 80), user.c));
         case 'reservecreate': return ok(await db.reserveCreate(period(body.period), user.c));
         case 'accountsave': return ok(await db.saveAccount(body || {}));
         case 'manualsave': {
@@ -351,6 +431,15 @@ const handlers = {
         }
         return ok(await db.listLedger({ kw: String(query.kw || '').trim(), frcvpay: query.frcvpay || '', ftype: query.ftype || '' }));
       }
+      case 'susplist': {
+        const [f, t] = range(query, 366);
+        const st = ['未結清', '未沖銷', '待人工', '部分沖銷', '已沖銷', '溢收待退', '已退款', '作廢'].includes(query.status) ? query.status : '';
+        return ok(await db.susp.list({ from: f, to: t, status: st, src: /^[1-7]$/.test(query.src || '') ? query.src : '', kw: txt(query.kw, 40) }));
+      }
+      case 'susp': return ok(await db.susp.get(Number(query.id)));
+      case 'suspledgers': return ok(await db.susp.openLedgers(txt(query.kw, 40)));
+      case 'cardpending': return ok(await db.susp.cardPending());
+      case 'cardsettles': { const [f, t] = range(query, 366); return ok(await db.susp.cardSettles(f, t)); }
       case 'suspense': { const [f, t] = range(query, 366); return ok(await db.listSuspense(f, t)); }
       case 'bank': { const [f, t] = range(query, 366); return ok(await db.listBankTxn(f, t)); }
       case 'claims': { const [f, t] = range(query, 366); return ok(await db.listClaims(f, t)); }
