@@ -98,6 +98,7 @@ test('暫收管理整合流程', async () => {
   // 線上自動沖銷的資料不能再處理
   const autoRow = ok(await acct('GET', { op: 'susplist', ...rng })).find((x) => x.auto);
   assert.ok(autoRow);
+  assert.deepStrictEqual([autoRow.matched_amt, autoRow.balance], [5000, 0]);
   assert.match((await acct('POST', { op: 'suspvoid', id: autoRow.id, reason: 'x' })).data.error, /自動沖銷/);
 
   // ⑤ 傳票：立暫收、暫收沖銷、溢收退款；自動沖銷那筆仍開收費沖銷傳票

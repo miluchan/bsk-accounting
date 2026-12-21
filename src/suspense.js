@@ -336,8 +336,11 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
   // ═════════ 查詢 ═════════
   const shape = (r) => {
     const x = trimRow(r);
-    return { ...x, id: Number(x.id), amount: n(x.amount), matched_amt: n(x.matched_amt), refund_amt: n(x.refund_amt),
-      balance: x.status === ST.VOID ? 0 : n(x.amount) - n(x.matched_amt) - n(x.refund_amt), src_label: SRC[x.src] || '', auto: isAuto(r) };
+    const auto = isAuto(r);
+    // 線上繳費入帳即沖銷：沒有沖銷明細，已沖銷＝全額、餘額 0
+    const matched = auto ? n(x.amount) : n(x.matched_amt);
+    return { ...x, id: Number(x.id), amount: n(x.amount), matched_amt: matched, refund_amt: n(x.refund_amt),
+      balance: x.status === ST.VOID || auto ? 0 : n(x.amount) - matched - n(x.refund_amt), src_label: SRC[x.src] || '', auto };
   };
 
   async function list({ from, to, status, src, kw }) {
