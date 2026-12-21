@@ -8,7 +8,7 @@
  *   RECEIPT 收費沖銷（frcvpay = P，依繳費日 dpay）  收入傳票
  *           借 銀行存款（彙總）
  *           貸 應收保費（逐張保單）
- *           同時寫入銀行存款檔 bank_txn（依收費單號逐筆存入），帳款檔回寫收費製票號碼／日期
+ *           同時寫入銀行存款檔 ao_bank_txn（依收費單號逐筆存入），帳款檔回寫收費製票號碼／日期
  *   CLAIM   理賠結案立帳（理賠帳款檔 ao_stl_close，依賠案日 dclose）  轉帳傳票
  *           借 保險賠款（依明細險類 insure_kind＝科目代碼，彙總）
  *           貸 應付保險賠款（逐案，子帳欄位放賠款號碼）
@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS gl_voucher_src (
 
 -- ═════════ 銀行存款檔 ═════════
 -- 銀行帳戶（is_default = 收費存入帳戶）
-CREATE TABLE IF NOT EXISTS bank_accounts (
+CREATE TABLE IF NOT EXISTS ao_bank_accounts (
   bank_code    VARCHAR(8)  PRIMARY KEY,       -- 內部帳戶代號
   bank_name    VARCHAR(40) NOT NULL,          -- 銀行／分行
   account_no   VARCHAR(20) NOT NULL DEFAULT '',
@@ -100,13 +100,13 @@ CREATE TABLE IF NOT EXISTS bank_accounts (
   is_default   BOOLEAN     NOT NULL DEFAULT false,
   active       BOOLEAN     NOT NULL DEFAULT true
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_bank_accounts_default ON bank_accounts (is_default) WHERE is_default;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_bank_accounts_default ON ao_bank_accounts (is_default) WHERE is_default;
 
 -- 銀行存款異動明細（存入 D／提出 C）
-CREATE TABLE IF NOT EXISTS bank_txn (
+CREATE TABLE IF NOT EXISTS ao_bank_txn (
   id         BIGSERIAL   PRIMARY KEY,
   txn_date   DATE        NOT NULL,
-  bank_code  VARCHAR(8)  NOT NULL REFERENCES bank_accounts(bank_code),
+  bank_code  VARCHAR(8)  NOT NULL REFERENCES ao_bank_accounts(bank_code),
   dc         CHAR(1)     NOT NULL CHECK (dc IN ('D', 'C')),
   amount     NUMERIC(14,0) NOT NULL CHECK (amount > 0),
   summary    VARCHAR(100) NOT NULL DEFAULT '',
@@ -115,8 +115,8 @@ CREATE TABLE IF NOT EXISTS bank_txn (
   voucher_no VARCHAR(16) REFERENCES gl_voucher(voucher_no),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS bank_txn_x1 ON bank_txn (bank_code, txn_date);
-ALTER TABLE bank_txn ADD COLUMN IF NOT EXISTS suspense_id BIGINT;   -- 來源暫收保費檔
+CREATE INDEX IF NOT EXISTS bank_txn_x1 ON ao_bank_txn (bank_code, txn_date);
+ALTER TABLE ao_bank_txn ADD COLUMN IF NOT EXISTS suspense_id BIGINT;   -- 來源暫收保費檔
 
 -- 暫收保費檔：金流入帳先立暫收，沖銷到帳款後才立銀行存款檔
 CREATE TABLE IF NOT EXISTS prem_suspense (
@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS prem_suspense (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS prem_suspense_x1 ON prem_suspense (rcv_date, status);
-CREATE INDEX IF NOT EXISTS bank_txn_x2 ON bank_txn (voucher_no);
+CREATE INDEX IF NOT EXISTS bank_txn_x2 ON ao_bank_txn (voucher_no);
 
 -- 範例科目（已存在不覆蓋，保留在 DB 改過的內容）
 INSERT INTO gl_accounts (code, name, category, dc) VALUES
@@ -161,7 +161,7 @@ INSERT INTO gl_account_map (map_key, account_code, note) VALUES
   ('WHT', '2171', '代扣稅款')
 ON CONFLICT (map_key) DO NOTHING;
 
-INSERT INTO bank_accounts (bank_code, bank_name, account_no, account_code, is_default) VALUES
+INSERT INTO ao_bank_accounts (bank_code, bank_name, account_no, account_code, is_default) VALUES
   ('B001', '保費收費專戶（請改為實際銀行）', '', '1113', true)
 ON CONFLICT (bank_code) DO NOTHING;
 
@@ -222,6 +222,7 @@ const VTYPES = {
   SMATCH: { kind: '轉帳傳票', label: '暫收沖銷' },
   SREFUND: { kind: '支出傳票', label: '溢收退款' },
   CSETTLE: { kind: '收入傳票', label: '信用卡撥款' },
+  BANKADJ: { kind: '轉帳傳票', label: '銀存異動' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 

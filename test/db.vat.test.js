@@ -74,10 +74,10 @@ test('營業稅', async () => {
   assert.strictEqual((await acct('POST', { op: 'vatpay', period: pp })).status, 409, '不能重複繳');
   const pvv = (await acct('GET', { op: 'voucher', no: pay.data.voucher_no })).data;
   assert.deepStrictEqual(pvv.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['2131', 125, 0], ['1113', 0, 125]]);
-  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE voucher_no = '${pay.data.voucher_no}' AND dc = 'C' AND amount = 125`))[0].n, 1);
+  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM ao_bank_txn WHERE voucher_no = '${pay.data.voucher_no}' AND dc = 'C' AND amount = 125`))[0].n, 1);
   assert.match((await acct('POST', { op: 'reverse', no: v1.data.voucher_no, reason: 'x' })).data.error, /已繳納/);
   assert.strictEqual((await acct('POST', { op: 'void', no: pay.data.voucher_no, reason: '重繳' })).status, 200);
-  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE amount = 125`))[0].n, 0, '作廢繳稅傳票 → 銀存支出刪除');
+  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM ao_bank_txn WHERE amount = 125`))[0].n, 0, '作廢繳稅傳票 → 銀存支出刪除');
   pay = await acct('POST', { op: 'vatpay', period: pp });
   assert.strictEqual(pay.status, 200, JSON.stringify(pay.data));
   await acct('POST', { op: 'post', nos: [pay.data.voucher_no] });

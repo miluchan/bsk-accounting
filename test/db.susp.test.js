@@ -57,7 +57,7 @@ test('暫收管理整合流程', async () => {
   assert.match(r1.rcv_no, /^R\d{11}$/);
   let la = await ledgerOf(pA);
   assert.deepStrictEqual([la.f, la.ipay], ['P', r1.rcv_no]);
-  const [bt] = await sql('SELECT dc, amount, src_type, suspense_id FROM bank_txn WHERE ref_no = $1', [r1.rcv_no]);
+  const [bt] = await sql('SELECT dc, amount, src_type, suspense_id FROM ao_bank_txn WHERE ref_no = $1', [r1.rcv_no]);
   assert.deepStrictEqual([bt.dc, Number(bt.amount), bt.src_type.trim(), Number(bt.suspense_id)], ['D', 20000, 'SUSP', r1.id]);
 
   // ② 短收：9000 對 10000 → 待人工；人工沖銷 9000（帳款仍未收）
@@ -145,7 +145,7 @@ test('暫收管理整合流程', async () => {
   const r9 = ok(await acct('POST', { op: 'suspreg', src_type: '2', amount: 777, payer: '誤登', match_key: '' }));
   assert.match(r9.note, /沒有比對鍵/);
   ok(await acct('POST', { op: 'suspvoid', id: r9.id, reason: '誤登' }));
-  assert.strictEqual((await sql('SELECT count(*)::int AS n FROM bank_txn WHERE ref_no = $1', [r9.rcv_no]))[0].n, 0);
+  assert.strictEqual((await sql('SELECT count(*)::int AS n FROM ao_bank_txn WHERE ref_no = $1', [r9.rcv_no]))[0].n, 0);
 
   // 清單篩選、月結檢核
   const open = ok(await acct('GET', { op: 'susplist', ...rng, status: '未結清' }));
@@ -153,5 +153,5 @@ test('暫收管理整合流程', async () => {
   const cc = ok(await acct('GET', { op: 'closecheck', period: `${Number(today.slice(0, 4)) - 1911}${today.slice(5, 7)}` }));
   assert.ok(cc.items.find((x) => x.key === 'suspense'));
   const src = cc.items.find((x) => x.key === 'sources');
-  assert.match(src.detail, /暫收 \d/); // 沖正後的沖銷傳票、取消沖銷……還有待開立
+  assert.match(src.detail, /暫收／銀存 \d/); // 沖正後的沖銷傳票、取消沖銷……還有待開立
 });

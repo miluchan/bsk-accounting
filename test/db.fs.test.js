@@ -78,7 +78,7 @@ test('科目表、人工傳票、財務報表', async () => {
   assert.deepStrictEqual(ck.items.filter((x) => x.level === 'hard').map((x) => x.status).filter((x) => x !== 'ok'), []);
   const need = ck.items.filter((x) => x.status === 'warn' || x.level === 'manual');
   assert.deepStrictEqual(need.map((x) => x.key), ['bank', 'estimates']);
-  assert.match(ck.items.find((x) => x.key === 'bank').detail, /帳上銀行存款 600000000/);
+  assert.match(ck.items.find((x) => x.key === 'bank').detail, /1113 總帳 \d+ 元、銀存帳/);
   assert.match((await acct('POST', { op: 'close', period: rp(prev), acks: { bank: '已核對' } })).data.error, /應計項目/);
   let cl = await acct('POST', { op: 'close', period: rp(prev), acks: { bank: '已核對對帳單', estimates: '開業首月無薪資' } });
   assert.strictEqual(cl.status, 200, JSON.stringify(cl.data));

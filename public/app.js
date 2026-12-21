@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', SUSPIN: '立暫收', SMATCH: '暫收沖銷', SREFUND: '溢收退款', CSETTLE: '信用卡撥款', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', SUSPIN: '立暫收', SMATCH: '暫收沖銷', SREFUND: '溢收退款', CSETTLE: '信用卡撥款', BANKADJ: '銀存異動', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
 
   // ── 日期：畫面一律民國年 ──
@@ -58,6 +58,7 @@
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${b.dataset.tab}`));
     if (b.dataset.tab === 'close') loadPeriods();
     if (b.dataset.tab === 'susp' && !b.dataset.loaded) { b.dataset.loaded = '1'; initSusp(); }
+    if (b.dataset.tab === 'bank' && !b.dataset.loaded) { b.dataset.loaded = '1'; initBank(); }
     if (b.dataset.tab === 'ri' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiMaster(); }
     if (b.dataset.tab === 'ristmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiStmts(); }
     if (b.dataset.tab === 'manual' && !b.dataset.loaded) { b.dataset.loaded = '1'; initManual(); }
@@ -1626,6 +1627,239 @@
     if (!reason || !reason.trim()) return;
     busy(t, async () => { await post({ op: 'cardunsettle', id: Number(t.dataset.id), reason }); toast(`${t.dataset.no} 已取消`); await Promise.all([loadCardPending(), loadSettles()]); });
   });
+
+  // ═════════ 銀存管理 ═════════
+  const ADJ = { INT: '利息收入', FEE: '銀行手續費', XFER: '帳戶間轉帳', OIN: '其他收入', OOUT: '其他支出' };
+  let bkAccts = []; let bkRows = []; let bsRows = [];
+  const bkCode = () => $('bkAcct').value;
+  const rocP5 = (iso) => roc(iso).slice(0, 5);
+  async function loadBankAccts(keep) {
+    bkAccts = await get('bankaccts');
+    const cur = keep || bkCode();
+    $('bkAcct').innerHTML = bkAccts.map((a) => `<option value="${esc(a.bank_code)}"${a.active ? '' : ' disabled'}>${esc(a.bank_code)} ${esc(a.bank_name)}${a.is_default ? '（預設收費）' : ''}${a.active ? '' : '（停用）'}</option>`).join('');
+    if (cur && bkAccts.some((a) => a.bank_code === cur)) $('bkAcct').value = cur;
+  }
+  function initBank() {
+    $('bkFrom').value = roc(monthStart); $('bkTo').value = roc(today);
+    const pm = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 2, 1)).toISOString().slice(0, 10);
+    $('rcPeriod').value = rocP5(pm);
+    loadBankAccts().then(loadBank).catch((e) => toast(e.message, true));
+  }
+  async function loadBank() {
+    await Promise.all([loadLedger(), loadStmt(), loadReconHist()]);
+  }
+  async function loadLedger() {
+    const d = await get('bankledger', { bank_code: bkCode(), from: $('bkFrom').value, to: $('bkTo').value });
+    bkRows = d.rows;
+    const a = d.account;
+    const dep = bkRows.filter((r) => r.dc === 'D').reduce((t, r) => t + r.amount, 0);
+    const wd = bkRows.filter((r) => r.dc === 'C').reduce((t, r) => t + r.amount, 0);
+    $('bkSum').innerHTML = `<div class="card"><small>帳號</small><b class="mono" style="font-size:15px">${esc(maskAcct(a.account_no))}</b></div>
+      <div class="card"><small>期初（區間前）</small><b>${num(d.opening)}</b></div><div class="card"><small>存入</small><b>${num(dep)}</b></div>
+      <div class="card"><small>提出</small><b>${num(wd)}</b></div><div class="card"><small>帳上餘額</small><b>${num(d.closing)}</b></div>
+      <div class="card"><small>未勾稽</small><b>${num(bkRows.filter((r) => !r.stmt_id).length)} 筆</b></div>`;
+    $('bkLed').innerHTML = bkRows.length ? `<div class="wrap"><table class="t"><thead><tr><th>日期</th><th>來源</th><th>摘要</th><th>單號</th><th class="n">存入</th><th class="n">提出</th><th class="n">餘額</th><th>傳票</th><th>對帳單</th><th></th></tr></thead><tbody>
+      ${bkRows.map((r) => `<tr><td>${rocShow(r.txn_date)}</td><td>${esc(r.src_label)}</td><td>${esc(r.summary)}</td><td class="mono">${esc(r.ref_no)}</td>
+        <td class="n">${r.dc === 'D' ? num(r.amount) : ''}</td><td class="n">${r.dc === 'C' ? num(r.amount) : ''}</td><td class="n money">${num(r.balance)}</td>
+        <td class="mono">${r.voucher_no ? `<a href="#" class="bkV" data-no="${esc(r.voucher_no)}">${esc(r.voucher_no)}</a>` : '<small>待開立</small>'}</td>
+        <td>${r.stmt_id ? `✓ <small>${rocShow(r.stmt_date)}</small>` : ''}</td>
+        <td>${ADJ[r.src_type] && !r.voucher_no && !r.stmt_id ? `<button class="small danger bkDel" data-no="${esc(r.ref_no)}">刪除</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>` : empty('區間內沒有銀存異動');
+  }
+  $('btnBk').onclick = (e) => busy(e.target, loadBank);
+  $('bkAcct').onchange = () => loadBank().catch((e) => toast(e.message, true));
+  $('btnBkCsv').onclick = () => csv(`銀存明細_${bkCode()}_${roc(today)}.csv`, [['日期', '來源', '摘要', '單號', '存入', '提出', '餘額', '傳票', '勾稽對帳單日'],
+    ...bkRows.map((r) => [roc(r.txn_date), r.src_label, r.summary, r.ref_no, r.dc === 'D' ? r.amount : '', r.dc === 'C' ? r.amount : '', r.balance, r.voucher_no || '', r.stmt_date ? roc(r.stmt_date) : ''])]);
+  $('bkLed').addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.classList.contains('bkV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (!t.classList.contains('bkDel')) return;
+    if (!confirm(`刪除銀存異動 ${t.dataset.no}？`)) return;
+    busy(t, async () => { await post({ op: 'bankadjcancel', ref_no: t.dataset.no }); toast('已刪除'); await loadLedger(); });
+  });
+
+  /** 其他異動（可由對帳單列帶入） */
+  function openAdj(stmt) {
+    const others = bkAccts.filter((a) => a.active && a.bank_code !== bkCode());
+    const kind0 = stmt ? (stmt.dc === 'D' ? 'INT' : 'FEE') : 'INT';
+    modal(`其他異動　${bkCode()}`, `<div class="form">
+        <label class="r" for="ajKind">類別</label><select id="ajKind">${Object.entries(ADJ).map(([k, v]) => `<option value="${k}"${k === kind0 ? ' selected' : ''}>${v}</option>`).join('')}</select>
+        <label class="r" for="ajDate">日期</label><input id="ajDate" class="d7" maxlength="7" inputmode="numeric" value="${stmt ? roc(stmt.txn_date) : roc(today)}">
+        <label class="r" for="ajAmt">金額</label><input id="ajAmt" inputmode="numeric" value="${stmt ? stmt.amount : ''}">
+        <label class="r aj-x" for="ajTo">轉入帳戶</label><select id="ajTo" class="aj-x">${others.map((a) => `<option value="${esc(a.bank_code)}">${esc(a.bank_code)} ${esc(a.bank_name)}</option>`).join('')}</select>
+        <label class="r aj-o" for="ajContra">對方科目</label><input id="ajContra" class="aj-o" maxlength="10" placeholder="空白＝預設">
+        <label class="r" for="ajSum">摘要</label><input id="ajSum" maxlength="80" value="${stmt ? esc(stmt.summary) : ''}"></div>
+      <p class="hint">利息收入 → 借 銀行存款／貸 利息收入 4401；銀行手續費 → 借 手續費支出 6122／貸 銀行存款；帳戶間轉帳 → 兩個帳戶各一筆；其他收入預設 4501、其他支出預設 5501，可改對方科目（不可用有子帳的科目）。${stmt ? '<br>登錄後自動與這列對帳單勾稽。' : ''}</p>
+      <div class="form-actions"><button type="button" id="ajGo" class="primary">登錄</button></div>`);
+    const sync = () => { const k = $('ajKind').value;
+      document.querySelectorAll('.aj-x').forEach((x) => x.classList.toggle('hidden', k !== 'XFER'));
+      document.querySelectorAll('.aj-o').forEach((x) => x.classList.toggle('hidden', k === 'XFER')); };
+    $('ajKind').onchange = sync; sync();
+    $('ajGo').onclick = (ev) => busy(ev.target, async () => {
+      const d = await post({ op: 'bankadj', bank_code: bkCode(), kind: $('ajKind').value, txn_date: $('ajDate').value, amount: $('ajAmt').value.replace(/,/g, ''),
+        to_bank: $('ajTo').value, contra_code: $('ajContra').value, summary: $('ajSum').value, stmt_id: stmt ? stmt.id : null });
+      $('modal').classList.add('hidden'); toast(`已登錄 ${d.ref_no}`); await loadBank();
+    });
+  }
+  $('btnBkAdj').onclick = () => openAdj(null);
+
+  // 帳戶維護
+  $('btnBkAcct').onclick = () => {
+    const form = (a) => `<div class="form">
+        <label class="r" for="baCode">帳戶代號</label><input id="baCode" maxlength="8" value="${esc(a.bank_code || '')}"${a.bank_code ? ' disabled' : ''} placeholder="例 B002">
+        <label class="r" for="baName">銀行／分行</label><input id="baName" maxlength="40" value="${esc(a.bank_name || '')}">
+        <label class="r" for="baNo">帳號</label><input id="baNo" maxlength="20" inputmode="numeric" value="${esc(a.account_no || '')}">
+        <label class="r" for="baGl">對應科目</label><input id="baGl" maxlength="10" value="${esc(a.account_code || '1113')}">
+        <label class="r" for="baPur">用途</label><select id="baPur">${['收款', '付款', '專戶', '一般'].map((x) => `<option${x === (a.purpose || '一般') ? ' selected' : ''}>${x}</option>`).join('')}</select>
+        <label class="r" for="baOd">期初日</label><input id="baOd" class="d7" maxlength="7" inputmode="numeric" value="${a.opening_date ? roc(a.opening_date) : ''}">
+        <label class="r" for="baOb">期初餘額</label><input id="baOb" inputmode="numeric" value="${a.opening_balance || 0}">
+        <label class="r">設定</label><div class="radios"><label><input type="checkbox" id="baDef"${a.is_default ? ' checked' : ''}> 預設收費帳戶</label><label><input type="checkbox" id="baAct"${a.active === false ? '' : ' checked'}> 使用中</label></div>
+        <label class="r" for="baNote">備註</label><input id="baNote" maxlength="100" value="${esc(a.note || '')}"></div>
+      <p class="hint">期初餘額＝期初日開始前的銀行餘額（例如開帳傳票記入銀行存款的金額），月結會比對「銀存帳＝總帳」。已有確認的調節表後不能再改期初。</p>
+      <div class="form-actions"><button type="button" id="baBack">回清單</button><button type="button" id="baGo" class="primary">儲存</button></div>`;
+    const listView = () => {
+      $('mTitle').textContent = '銀行帳戶維護';
+      $('mBody').innerHTML = `<div class="wrap"><table class="t"><thead><tr><th>代號</th><th>銀行／分行</th><th>帳號</th><th>科目</th><th>用途</th><th>期初日</th><th class="n">期初餘額</th><th>狀態</th><th></th></tr></thead><tbody>
+        ${bkAccts.map((a, i) => `<tr${a.active ? '' : ' class="muted"'}><td class="mono">${esc(a.bank_code)}</td><td>${esc(a.bank_name)}${a.is_default ? ' <span class="tag 有效">預設收費</span>' : ''}</td><td class="mono">${esc(maskAcct(a.account_no))}</td>
+          <td>${esc(a.account_code)} ${esc(a.account_name || '')}</td><td>${esc(a.purpose)}</td><td>${a.opening_date ? rocShow(a.opening_date) : ''}</td><td class="n">${num(a.opening_balance)}</td>
+          <td>${a.active ? '使用中' : '停用'}</td><td><button class="small baEdit" data-i="${i}">修改</button></td></tr>`).join('')}</tbody></table></div>
+        <div class="form-actions"><button type="button" id="baNew" class="primary">新增帳戶</button></div>`;
+      $('mBody').querySelectorAll('.baEdit').forEach((b) => b.addEventListener('click', () => editView(bkAccts[Number(b.dataset.i)])));
+      $('baNew').onclick = () => editView({});
+    };
+    const editView = (a) => {
+      $('mTitle').textContent = a.bank_code ? `修改帳戶　${a.bank_code}` : '新增帳戶';
+      $('mBody').innerHTML = form(a);
+      $('baBack').onclick = listView;
+      $('baGo').onclick = (ev) => busy(ev.target, async () => {
+        await post({ op: 'bankacct', isNew: !a.bank_code, bank_code: $('baCode').value, bank_name: $('baName').value, account_no: $('baNo').value, account_code: $('baGl').value,
+          purpose: $('baPur').value, opening_date: $('baOd').value, opening_balance: $('baOb').value, is_default: $('baDef').checked, active: $('baAct').checked, note: $('baNote').value });
+        toast('已儲存'); await loadBankAccts(a.bank_code || $('baCode').value.toUpperCase()); listView(); await loadBank();
+      });
+    };
+    modal('銀行帳戶維護', '', true);
+    listView();
+  };
+
+  // 對帳單
+  async function loadStmt() {
+    bsRows = await get('stmtlist', { bank_code: bkCode(), from: $('bkFrom').value, to: $('bkTo').value, status: $('stStatus').value });
+    $('stOut').innerHTML = bsRows.length ? `<div class="wrap"><table class="t"><thead><tr><th>交易日</th><th>摘要</th><th>備註</th><th class="n">存入</th><th class="n">提出</th><th class="n">餘額</th><th>狀態</th><th>勾稽的銀存明細</th><th></th></tr></thead><tbody>
+      ${bsRows.map((s, i) => `<tr${s.status === '忽略' ? ' class="muted"' : ''}><td>${rocShow(s.txn_date)}</td><td>${esc(s.summary)}</td><td class="mono">${esc(s.ref)}</td>
+        <td class="n">${s.dc === 'D' ? num(s.amount) : ''}</td><td class="n">${s.dc === 'C' ? num(s.amount) : ''}</td><td class="n">${s.balance === null ? '' : num(s.balance)}</td>
+        <td>${tag(s.status)}${s.ignore_reason ? `<br><small>${esc(s.ignore_reason)}</small>` : ''}</td>
+        <td>${s.txns.map((t) => `<small class="mono">${esc(t.ref_no || t.id)}</small> <small>${num(t.amount)}</small>`).join('<br>')}</td>
+        <td>${s.status === '未勾稽' ? `<button class="small primary stLink" data-i="${i}">勾稽</button> ${s.dc === 'D' ? `<button class="small stSusp" data-i="${i}">立暫收</button> ` : ''}<button class="small stAdj" data-i="${i}">其他異動</button> <button class="small stIgn" data-i="${i}">忽略</button>`
+          : `<button class="small danger stUn" data-i="${i}">取消</button>`}</td></tr>`).join('')}</tbody></table></div>` : empty('查無對帳單資料');
+  }
+  $('btnSt').onclick = (e) => busy(e.target, loadStmt);
+  $('stStatus').onchange = () => loadStmt().catch((e) => toast(e.message, true));
+  $('btnStAuto').onclick = (e) => busy(e.target, async () => {
+    const d = await post({ op: 'stmtauto', bank_code: bkCode(), from: $('bkFrom').value, to: $('bkTo').value, days: $('stDays').value });
+    toast(`檢查 ${d.checked} 列，自動勾稽 ${d.linked} 列`); await loadBank();
+  });
+  const FMT_LABEL = { skip: '略過前幾行（標題）', date: '日期欄', summary: '摘要欄', dep: '存入欄', wd: '提出欄', amt: '金額欄（正存負提，用這欄就不填存入／提出）', bal: '餘額欄', ref: '備註欄（虛擬帳號、帳號）' };
+  $('btnStFmt').onclick = () => {
+    const a = bkAccts.find((x) => x.bank_code === bkCode()) || {};
+    const f = a.stmt_format || {};
+    modal(`對帳單欄位設定　${bkCode()}`, `<p class="hint">填欄位是第幾欄（從 1 起算，0＝沒有這欄）。各銀行網銀匯出的格式不同，每個帳戶各自設定一次。</p><div class="form">
+      ${Object.entries(FMT_LABEL).map(([k, v]) => `<label class="r" for="fm_${k}">${v}</label><input id="fm_${k}" inputmode="numeric" style="width:70px" value="${f[k] ?? ''}">`).join('')}</div>
+      <div class="form-actions"><button type="button" id="fmGo" class="primary">儲存</button></div>`);
+    $('fmGo').onclick = (ev) => busy(ev.target, async () => {
+      const fmt = Object.fromEntries(Object.keys(FMT_LABEL).map((k) => [k, $(`fm_${k}`).value || 0]));
+      await post({ op: 'bankfmt', bank_code: bkCode(), fmt });
+      $('modal').classList.add('hidden'); toast('已儲存欄位設定'); await loadBankAccts(bkCode());
+    });
+  };
+  $('btnStImp').onclick = () => {
+    const a = bkAccts.find((x) => x.bank_code === bkCode()) || {};
+    const f = a.stmt_format || {};
+    const cols = ['date', 'summary', 'dep', 'wd', 'amt', 'bal', 'ref'].filter((k) => Number(f[k])).sort((x, y) => f[x] - f[y]).map((k) => `第 ${f[k]} 欄 ${FMT_LABEL[k].replace(/（.*/, '')}`).join('、');
+    modal(`匯入對帳單　${bkCode()}`, `<p class="hint">從網銀匯出的 CSV 或 Excel 全選複製後貼上。目前欄位設定：${esc(cols)}；略過前 ${Number(f.skip) || 0} 行。格式不同請先按「欄位設定」。重複匯入同一份會自動略過已匯入的列。</p>
+      <textarea id="stText" rows="12" style="width:100%;font-family:Consolas,monospace"></textarea>
+      <div class="form-actions"><button type="button" id="stGo" class="primary">匯入</button></div>`, true);
+    $('stGo').onclick = (ev) => busy(ev.target, async () => {
+      const d = await post({ op: 'stmtimport', bank_code: bkCode(), text: $('stText').value });
+      $('modal').classList.add('hidden'); toast(`已匯入 ${d.added} 列${d.skipped ? `，略過重複 ${d.skipped} 列` : ''}`); await loadStmt();
+    });
+  };
+  $('stOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (!t.dataset.i) return;
+    const s = bsRows[Number(t.dataset.i)];
+    if (t.classList.contains('stAdj')) return openAdj(s);
+    if (t.classList.contains('stIgn')) {
+      const reason = prompt('忽略這列對帳單（不需入帳，例如銀行當日沖回）。請輸入原因：');
+      if (!reason || !reason.trim()) return;
+      return busy(t, async () => { await post({ op: 'stmtignore', id: s.id, reason }); await loadStmt(); });
+    }
+    if (t.classList.contains('stUn')) {
+      if (!confirm('取消這列對帳單的勾稽／忽略？')) return;
+      return busy(t, async () => { await post({ op: 'stmtunlink', id: s.id }); await loadBank(); });
+    }
+    if (t.classList.contains('stSusp')) {
+      const payer = prompt(`以這列存入 ${num(s.amount)} 元立暫收（匯款），並勾稽。\n繳款人：`, s.summary);
+      if (payer === null) return;
+      return busy(t, async () => {
+        const d = await post({ op: 'stmtsusp', id: s.id, payer });
+        toast(`已立暫收 ${d.rcv_no}；${d.matched ? `已自動沖銷 ${(d.policies || []).join('、')}` : `列待人工：${d.note || ''}`}`, !d.matched); await loadBank();
+      });
+    }
+    if (t.classList.contains('stLink')) {
+      const from = new Date(Date.parse(s.txn_date) - 15 * 86400000).toISOString().slice(0, 10);
+      const to = new Date(Date.parse(s.txn_date) + 15 * 86400000).toISOString().slice(0, 10);
+      busy(t, async () => {
+        const txns = await get('banktxnopen', { bank_code: bkCode(), from: roc(from), to: roc(to > today ? today : to), dc: s.dc });
+        modal(`勾稽對帳單　${rocShow(s.txn_date)}　${s.dc === 'D' ? '存入' : '提出'} ${num(s.amount)}`, `<p class="hint">${esc(s.summary)} ${esc(s.ref)}。勾選的銀存明細合計需等於對帳單金額（可多筆對一列，例如銀行把幾筆合併入帳）。只列前後 15 天、同方向、未勾稽的明細。</p>
+          ${txns.length ? `<div class="wrap"><table class="t"><thead><tr><th></th><th>日期</th><th>來源</th><th>摘要</th><th>單號</th><th class="n">金額</th></tr></thead><tbody>
+            ${txns.map((x, i) => `<tr><td class="c"><input type="checkbox" class="lkChk" data-i="${i}"${x.amount === s.amount ? '' : ''}></td><td>${rocShow(x.txn_date)}</td><td>${esc(x.src_label)}</td><td>${esc(x.summary)}</td><td class="mono">${esc(x.ref_no)}</td><td class="n money">${num(x.amount)}</td></tr>`).join('')}
+            </tbody></table></div><div class="bar" style="margin-top:8px"><span id="lkTot"></span><button type="button" id="lkGo" class="primary">勾稽</button></div>` : empty('前後 15 天沒有可勾稽的銀存明細；可用「立暫收」或「其他異動」登錄')}`, true);
+        if (!txns.length) return;
+        const sync = () => { const sum = [...document.querySelectorAll('.lkChk:checked')].reduce((a, x) => a + txns[Number(x.dataset.i)].amount, 0);
+          $('lkTot').innerHTML = `勾選合計 <b>${num(sum)}</b>／對帳單 ${num(s.amount)}${sum && sum !== s.amount ? ' <span class="bad">不相符</span>' : ''}`; };
+        document.querySelectorAll('.lkChk').forEach((x) => x.addEventListener('change', sync)); sync();
+        $('lkGo').onclick = (ev) => busy(ev.target, async () => {
+          await post({ op: 'stmtlink', id: s.id, txn_ids: [...document.querySelectorAll('.lkChk:checked')].map((x) => txns[Number(x.dataset.i)].id) });
+          $('modal').classList.add('hidden'); toast('已勾稽'); await loadBank();
+        });
+      });
+    }
+  });
+
+  // 餘額調節表
+  const rcRow = (label, v, cls = '') => `<tr class="${cls}"><td class="lbl">${label}</td><td class="n money">${v === null ? '—' : num(v)}</td></tr>`;
+  const rcItems = (list, f) => list.map((x) => `<tr class="item"><td>${rocShow(x.txn_date)} ${esc(x.summary)} <span class="mono">${esc(x[f] || '')}</span></td><td class="n">${num(x.amount)}</td></tr>`).join('');
+  async function calcRecon() {
+    const r = await get('recon', { bank_code: bkCode(), period: $('rcPeriod').value, stmt_balance: $('rcBal').value.replace(/,/g, '') });
+    $('rcOut').innerHTML = `<div class="fs-grid"><div><h4>公司帳</h4><table class="t recon"><tbody>
+        ${rcRow(`帳上餘額（${rocShow(r.end_date)}）`, r.book_balance)}
+        ${rcRow('加：銀行已收、公司未記', r.bank_d)}${rcItems(r.items.bankD, 'ref')}
+        ${rcRow('減：銀行已付、公司未記', r.bank_c)}${rcItems(r.items.bankC, 'ref')}
+        ${rcRow('調整後餘額', r.adj_book, 'tot')}</tbody></table></div>
+      <div><h4>銀行對帳單</h4><table class="t recon"><tbody>
+        ${rcRow(`對帳單餘額${r.stmt_last_date ? `（對帳單最後一筆 ${rocShow(r.stmt_last_date)}）` : ''}`, r.stmt_balance)}
+        ${rcRow('加：在途存款（公司已記、銀行未入）', r.in_transit)}${rcItems(r.items.inTransit, 'ref_no')}
+        ${rcRow('減：未兌現支出（公司已記、銀行未扣）', r.outstanding)}${rcItems(r.items.outstanding, 'ref_no')}
+        ${rcRow('調整後餘額', r.adj_bank, 'tot')}</tbody></table></div></div>
+      <p>${r.diff === null ? '<span class="warn">對帳單沒有餘額，請輸入對帳單月底餘額</span>' : r.diff === 0 ? '<b style="color:var(--ok)">✓ 兩邊調整後餘額相符，可以確認</b>' : `<span class="bad">差額 ${num(r.diff)} 元：請檢查未勾稽的對帳單與銀存明細</span>`}</p>`;
+    return r;
+  }
+  $('btnRc').onclick = (e) => busy(e.target, calcRecon);
+  $('btnRcOk').onclick = (e) => busy(e.target, async () => {
+    await post({ op: 'reconconfirm', bank_code: bkCode(), period: $('rcPeriod').value, stmt_balance: $('rcBal').value.replace(/,/g, '') });
+    toast('已確認調節表'); await Promise.all([calcRecon(), loadReconHist()]);
+  });
+  async function loadReconHist() {
+    const rows = await get('reconlist', { bank_code: bkCode() });
+    $('rcHist').innerHTML = rows.length ? `<h4>已確認的調節表</h4><div class="wrap"><table class="t"><thead><tr><th>月份</th><th class="n">帳上餘額</th><th class="n">銀行已收未記</th><th class="n">銀行已付未記</th><th class="n">對帳單餘額</th><th class="n">在途存款</th><th class="n">未兌現支出</th><th class="n">調整後餘額</th><th>確認人／時間</th><th></th></tr></thead><tbody>
+      ${rows.map((r, i) => `<tr><td>${esc(rocP5(`${r.period}-01`))}</td><td class="n">${num(r.book_balance)}</td><td class="n">${nz(r.bank_d)}</td><td class="n">${nz(r.bank_c)}</td><td class="n">${num(r.stmt_balance)}</td>
+        <td class="n">${nz(r.in_transit)}</td><td class="n">${nz(r.outstanding)}</td><td class="n money">${num(r.adj_balance)}</td><td>${esc(r.confirmed_by)} <small>${esc(String(r.confirmed_at).slice(0, 16).replace('T', ' '))}</small></td>
+        <td>${i === 0 ? `<button class="small danger rcUn" data-p="${esc(r.period)}">取消確認</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '';
+    $('rcHist').querySelectorAll('.rcUn').forEach((b) => b.addEventListener('click', () => {
+      if (!confirm(`取消 ${rocP5(`${b.dataset.p}-01`)} 的調節表確認？取消後該月對帳單才能再修改勾稽。`)) return;
+      busy(b, async () => { await post({ op: 'reconcancel', bank_code: bkCode(), period: rocP5(`${b.dataset.p}-01`) }); await loadReconHist(); });
+    }));
+  }
 
   // ═════════ 登入（由產險系統選單帶 ?sso= 進入） ═════════
   async function boot() {

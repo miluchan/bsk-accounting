@@ -116,11 +116,11 @@ test('再保分出', async () => {
   assert.strictEqual(st.data.vkind, '支出傳票');
   const sv = (await acct('GET', { op: 'voucher', no: st.data.voucher_no })).data;
   assert.deepStrictEqual(sv.lines.map((l) => [l.account_code, Number(l.dr), Number(l.cr)]), [['2161', 1500, 0], ['1161', 0, 225], ['1113', 0, 1275]]);
-  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE dc = 'C' AND amount = 1275`))[0].n, 1);
+  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM ao_bank_txn WHERE dc = 'C' AND amount = 1275`))[0].n, 1);
   assert.strictEqual((await acct('POST', { op: 'ristmtsettle', id: s1.id })).status, 409);
   assert.match((await acct('POST', { op: 'ristmtvoid', id: s1.id })).data.error, /結算傳票/);
   assert.strictEqual((await acct('POST', { op: 'void', no: st.data.voucher_no, reason: '重結' })).status, 200);
-  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM bank_txn WHERE amount = 1275`))[0].n, 0);
+  assert.strictEqual((await sql(`SELECT count(*)::int AS n FROM ao_bank_txn WHERE amount = 1275`))[0].n, 0);
   st = await acct('POST', { op: 'ristmtsettle', id: s1.id });
   await acct('POST', { op: 'post', nos: [st.data.voucher_no] });
   assert.strictEqual((await acct('POST', { op: 'ristmtvoid', id: s2.id })).status, 200);

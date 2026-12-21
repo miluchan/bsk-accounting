@@ -138,3 +138,11 @@ tr.muted td { color: #aaa; }
 .tag.自動 { background: #eee; color: #555; }
 input.alloc { width: 100px; text-align: right; }
 .sp-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+
+/* 銀存管理 */
+.tag.未勾稽 { background: #fff3cd; color: #7a5b00; }
+.tag.已勾稽 { background: #dcefdc; color: var(--ok); }
+.tag.忽略 { background: #eee; color: #888; }
+table.recon td.lbl { width: 60%; }
+table.recon tr.tot td { font-weight: 700; border-top: 2px solid #999; }
+table.recon tr.item td { color: #555; font-size: 13px; padding-left: 28px; }

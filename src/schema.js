@@ -3,6 +3,20 @@
  * 帳款檔、傳票、銀行存款、暫收、理賠帳款等既有資料表仍由住火系統 /api/init 建立（共用同一個 Neon 資料庫）
  */
 module.exports = `
+-- v2.20／財會 v1.12：銀行帳戶、銀存明細改名 ao_bank_accounts、ao_bank_txn（舊名保留為檢視表，舊版程式仍可讀寫）
+DO $$
+BEGIN
+  IF to_regclass('public.ao_bank_accounts') IS NULL AND EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relname = 'bank_accounts' AND c.relkind = 'r') THEN
+    ALTER TABLE bank_accounts RENAME TO ao_bank_accounts;
+    CREATE VIEW bank_accounts AS SELECT * FROM ao_bank_accounts;
+  END IF;
+  IF to_regclass('public.ao_bank_txn') IS NULL AND EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relname = 'bank_txn' AND c.relkind = 'r') THEN
+    ALTER TABLE bank_txn RENAME TO ao_bank_txn;
+    CREATE VIEW bank_txn AS SELECT * FROM ao_bank_txn;
+  END IF;
+END $$;
 -- 傳票狀態：已開立 → 已過帳；已開立可作廢（已作廢）；已過帳可沖正（原傳票改已沖正，另開沖正傳票）
 ALTER TABLE gl_voucher ADD COLUMN IF NOT EXISTS created_by  VARCHAR(10) NOT NULL DEFAULT '';
 ALTER TABLE gl_voucher ADD COLUMN IF NOT EXISTS posted_at   TIMESTAMPTZ;
@@ -37,7 +51,7 @@ CREATE TABLE IF NOT EXISTS claim_pay (
   payee_bank    VARCHAR(7)  NOT NULL DEFAULT '',      -- 匯款：受款銀行代碼
   payee_account VARCHAR(20) NOT NULL DEFAULT '',      -- 匯款：受款帳號
   check_no      VARCHAR(20) NOT NULL DEFAULT '',      -- 開票：支票號碼
-  bank_code     VARCHAR(8)  NOT NULL DEFAULT '',      -- 付款帳戶（bank_accounts）
+  bank_code     VARCHAR(8)  NOT NULL DEFAULT '',      -- 付款帳戶（ao_bank_accounts）
   amount        NUMERIC(14,0) NOT NULL CHECK (amount > 0),
   pay_date      DATE        NOT NULL,                 -- 預定付款日；確認付款後為實際付款日
   status        VARCHAR(4)  NOT NULL DEFAULT '待付款', -- 待付款 / 已付款 / 已作廢
@@ -54,7 +68,12 @@ CREATE TABLE IF NOT EXISTS claim_pay (
 CREATE INDEX IF NOT EXISTS claim_pay_x1 ON claim_pay (iclose);
 CREATE INDEX IF NOT EXISTS claim_pay_x2 ON claim_pay (status, pay_date);
 -- 銀行存款檔單號放得下付款單號（13 碼）
-ALTER TABLE bank_txn ALTER COLUMN ref_no TYPE VARCHAR(20);
+DO $$
+BEGIN
+  IF (SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'ao_bank_txn' AND column_name = 'ref_no') < 20 THEN
+    ALTER TABLE ao_bank_txn ALTER COLUMN ref_no TYPE VARCHAR(20);
+  END IF;
+END $$;
 
 -- ═════════ 佣金：科目、對帳單（佣金帳款檔、保經代號檔由住火系統 /api/init 建立） ═════════
 INSERT INTO gl_accounts (code, name, category, dc) VALUES
@@ -565,7 +584,7 @@ CREATE TABLE IF NOT EXISTS ao_card_settle (
 );
 
 -- 銀存明細來源（SUSP 立暫收、SREFUND 溢收退款、CSETTLE 信用卡撥款）
-ALTER TABLE bank_txn ADD COLUMN IF NOT EXISTS src_type VARCHAR(8) NOT NULL DEFAULT '';
+ALTER TABLE ao_bank_txn ADD COLUMN IF NOT EXISTS src_type VARCHAR(8) NOT NULL DEFAULT '';
 
 -- 科目：暫收保費、其他應收款－收款機構、手續費支出
 INSERT INTO gl_accounts (code, name, category, dc) VALUES
@@ -582,4 +601,57 @@ INSERT INTO gl_account_map (map_key, account_code, note) VALUES
   ('CARD_AR', '1143', '信用卡收款待撥款'),
   ('BANK_FEE', '6122', '信用卡手續費')
 ON CONFLICT (map_key) DO NOTHING;
+
+-- ═════════ 第五階段：銀存管理（v1.12）═════════
+ALTER TABLE ao_bank_accounts ADD COLUMN IF NOT EXISTS purpose         VARCHAR(4)    NOT NULL DEFAULT '收款';  -- 收款 / 付款 / 專戶 / 一般
+ALTER TABLE ao_bank_accounts ADD COLUMN IF NOT EXISTS currency        CHAR(3)       NOT NULL DEFAULT 'TWD';
+ALTER TABLE ao_bank_accounts ADD COLUMN IF NOT EXISTS opening_date    DATE;                                  -- 期初日（餘額為這一天開始前）
+ALTER TABLE ao_bank_accounts ADD COLUMN IF NOT EXISTS opening_balance NUMERIC(16,0) NOT NULL DEFAULT 0;
+ALTER TABLE ao_bank_accounts ADD COLUMN IF NOT EXISTS stmt_format     JSONB         NOT NULL DEFAULT '{}';   -- 對帳單欄位對照
+ALTER TABLE ao_bank_accounts ADD COLUMN IF NOT EXISTS note            VARCHAR(100)  NOT NULL DEFAULT '';
+ALTER TABLE ao_bank_txn ADD COLUMN IF NOT EXISTS stmt_id     BIGINT;                                  -- 勾稽的對帳單列
+ALTER TABLE ao_bank_txn ADD COLUMN IF NOT EXISTS contra_code VARCHAR(10) NOT NULL DEFAULT '';         -- 其他異動的對方科目
+ALTER TABLE ao_bank_txn ADD COLUMN IF NOT EXISTS created_by  VARCHAR(10) NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS ao_bank_txn_x3 ON ao_bank_txn (stmt_id);
+CREATE INDEX IF NOT EXISTS ao_bank_txn_x4 ON ao_bank_txn (ref_no);
+
+-- 銀行對帳單
+CREATE TABLE IF NOT EXISTS ao_bank_stmt (
+  id            BIGSERIAL     PRIMARY KEY,
+  bank_code     VARCHAR(8)    NOT NULL,
+  batch_no      VARCHAR(14)   NOT NULL,                  -- 匯入批號 BS + 民國年月日 + 4 碼
+  line_no       INTEGER       NOT NULL,
+  txn_date      DATE          NOT NULL,
+  dc            CHAR(1)       NOT NULL CHECK (dc IN ('D', 'C')),
+  amount        NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+  balance       NUMERIC(16,0),
+  summary       VARCHAR(100)  NOT NULL DEFAULT '',
+  ref           VARCHAR(60)   NOT NULL DEFAULT '',       -- 備註（虛擬帳號、匯款人帳號、票號）
+  status        VARCHAR(4)    NOT NULL DEFAULT '未勾稽', -- 未勾稽 / 已勾稽 / 忽略
+  ignore_reason VARCHAR(100)  NOT NULL DEFAULT '',
+  match_by      VARCHAR(10)   NOT NULL DEFAULT '',
+  matched_at    TIMESTAMPTZ,
+  imported_by   VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ao_bank_stmt_x1 ON ao_bank_stmt (bank_code, txn_date);
+
+-- 每月餘額調節表（確認後留存）
+CREATE TABLE IF NOT EXISTS ao_bank_recon (
+  id           BIGSERIAL     PRIMARY KEY,
+  bank_code    VARCHAR(8)    NOT NULL,
+  period       CHAR(7)       NOT NULL,                   -- YYYY-MM
+  end_date     DATE          NOT NULL,
+  book_balance NUMERIC(16,0) NOT NULL,                   -- 帳上餘額
+  stmt_balance NUMERIC(16,0) NOT NULL,                   -- 對帳單餘額
+  bank_d       NUMERIC(16,0) NOT NULL DEFAULT 0,         -- 銀行已收、公司未記
+  bank_c       NUMERIC(16,0) NOT NULL DEFAULT 0,         -- 銀行已付、公司未記
+  in_transit   NUMERIC(16,0) NOT NULL DEFAULT 0,         -- 在途存款
+  outstanding  NUMERIC(16,0) NOT NULL DEFAULT 0,         -- 未兌現支出
+  adj_balance  NUMERIC(16,0) NOT NULL,                   -- 調整後餘額
+  detail       JSONB         NOT NULL DEFAULT '{}',
+  confirmed_by VARCHAR(10)   NOT NULL DEFAULT '',
+  confirmed_at TIMESTAMPTZ   NOT NULL DEFAULT now(),
+  UNIQUE (bank_code, period)
+);
 `;

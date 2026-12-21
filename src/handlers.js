@@ -281,6 +281,51 @@ const handlers = {
           if (body.pay_date && !f.pay_date) throw new HttpError(400, '退費日格式錯誤（民國 7 碼）');
           return ok(await db.createRefund(f, user.c));
         }
+        // ── 銀存管理 ──
+        case 'bankacct': {
+          const a = {
+            bank_code: txt(body.bank_code, 8).toUpperCase(), bank_name: txt(body.bank_name, 40), account_no: txt(body.account_no, 20).replace(/[\s-]/g, ''),
+            account_code: txt(body.account_code, 10) || '1113', is_default: Boolean(body.is_default), active: body.active !== false,
+            purpose: ['收款', '付款', '專戶', '一般'].includes(body.purpose) ? body.purpose : '一般',
+            opening_date: body.opening_date ? isoDate(body.opening_date) : null, opening_balance: Number(String(body.opening_balance ?? 0).replace(/,/g, '')),
+            note: txt(body.note, 100),
+          };
+          if (!/^[A-Z0-9]{2,8}$/.test(a.bank_code)) throw new HttpError(400, '帳戶代號 2～8 碼英數字');
+          if (!a.bank_name) throw new HttpError(400, '請輸入銀行／分行名稱');
+          if (body.opening_date && !a.opening_date) throw new HttpError(400, '期初日格式錯誤（民國 7 碼）');
+          if (!Number.isInteger(a.opening_balance)) throw new HttpError(400, '期初餘額需為整數');
+          return ok(await db.bank.saveAccount(a, Boolean(body.isNew)));
+        }
+        case 'bankfmt': return ok(await db.bank.saveFormat(txt(body.bank_code, 8), body.fmt || {}));
+        case 'bankadj': {
+          const f = { bank_code: txt(body.bank_code, 8), kind: txt(body.kind, 4), amount: Number(String(body.amount ?? '').replace(/,/g, '')),
+            day: body.txn_date ? isoDate(body.txn_date) : null, to_bank: txt(body.to_bank, 8), contra_code: txt(body.contra_code, 10),
+            summary: txt(body.summary, 80), stmt_id: body.stmt_id ? Number(body.stmt_id) : null };
+          if (body.txn_date && !f.day) throw new HttpError(400, '日期格式錯誤（民國 7 碼）');
+          if (!Number.isInteger(f.amount) || f.amount <= 0) throw new HttpError(400, '金額需為正整數');
+          return ok(await db.bank.addAdjust(f, user.c));
+        }
+        case 'bankadjcancel': return ok(await db.bank.cancelAdjust(txt(body.ref_no, 20)));
+        case 'stmtimport': return ok(await db.bank.importStmt(txt(body.bank_code, 8), body.text, user.c));
+        case 'stmtauto': {
+          const [f, t] = range(body, 366);
+          const days = Math.min(Math.max(Number(body.days ?? 3) || 0, 0), 10);
+          return ok(await db.bank.autoLink(txt(body.bank_code, 8), f, t, days, user.c));
+        }
+        case 'stmtlink': return ok(await db.bank.link(Number(body.id), ids(body.txn_ids), user.c));
+        case 'stmtunlink': return ok(await db.bank.unlink(Number(body.id)));
+        case 'stmtignore': {
+          if (!txt(body.reason, 100)) throw new HttpError(400, '請輸入忽略原因');
+          return ok(await db.bank.ignore(Number(body.id), txt(body.reason, 100), user.c));
+        }
+        case 'stmtsusp': return ok(await db.bank.stmtToSusp(Number(body.id), { payer: txt(body.payer, 120), match_key: body.match_key === undefined ? undefined : txt(body.match_key, 40) }, user.c));
+        case 'reconconfirm': case 'reconcancel': {
+          const per = period(body.period);
+          if (body.op === 'reconcancel') return ok(await db.bank.cancelRecon(txt(body.bank_code, 8), per));
+          const sb = body.stmt_balance === '' || body.stmt_balance === undefined || body.stmt_balance === null ? null : Number(String(body.stmt_balance).replace(/,/g, ''));
+          if (sb !== null && !Number.isInteger(sb)) throw new HttpError(400, '對帳單餘額需為整數');
+          return ok(await db.bank.confirmRecon(txt(body.bank_code, 8), per, sb, user.c));
+        }
         // ── 暫收管理 ──
         case 'suspreg': return ok(await db.susp.register(suspInput(body), user.c));
         case 'suspimport': return ok(await db.susp.importRows(suspImport(body.text), user.c));
@@ -431,6 +476,23 @@ const handlers = {
         }
         return ok(await db.listLedger({ kw: String(query.kw || '').trim(), frcvpay: query.frcvpay || '', ftype: query.ftype || '' }));
       }
+      case 'bankaccts': return ok(await db.bank.listAccounts());
+      case 'bankledger': { const [f, t] = range(query, 366); return ok(await db.bank.ledger(txt(query.bank_code, 8), f, t)); }
+      case 'stmtlist': {
+        const [f, t] = range(query, 366);
+        return ok(await db.bank.listStmt(txt(query.bank_code, 8), f, t, ['未勾稽', '已勾稽', '忽略'].includes(query.status) ? query.status : ''));
+      }
+      case 'banktxnopen': {
+        const [f, t] = range(query, 366);
+        return ok(await db.bank.openTxns(txt(query.bank_code, 8), f, t, ['D', 'C'].includes(query.dc) ? query.dc : ''));
+      }
+      case 'recon': {
+        const per = period(query.period);
+        const sb = query.stmt_balance === undefined || query.stmt_balance === '' ? null : Number(String(query.stmt_balance).replace(/,/g, ''));
+        if (sb !== null && !Number.isInteger(sb)) throw new HttpError(400, '對帳單餘額需為整數');
+        return ok(await db.bank.recon(txt(query.bank_code, 8), per, sb));
+      }
+      case 'reconlist': return ok(await db.bank.listRecon(txt(query.bank_code, 8)));
       case 'susplist': {
         const [f, t] = range(query, 366);
         const st = ['未結清', '未沖銷', '待人工', '部分沖銷', '已沖銷', '溢收待退', '已退款', '作廢'].includes(query.status) ? query.status : '';

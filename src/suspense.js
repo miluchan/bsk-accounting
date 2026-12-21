@@ -42,8 +42,8 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
     return `${prefix}${roc(day)}${String(r.last).padStart(4, '0')}`;
   }
   async function defaultBank(client) {
-    const { rows: [b] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
-    if (!b) throw new DbError(500, '請先在 bank_accounts 設定預設收費帳戶（is_default = true）');
+    const { rows: [b] } = await client.query('SELECT bank_code FROM ao_bank_accounts WHERE is_default AND active LIMIT 1');
+    if (!b) throw new DbError(500, '請先在 ao_bank_accounts 設定預設收費帳戶（is_default = true）');
     return b.bank_code.trim();
   }
   async function lockSusp(client, id) {
@@ -163,7 +163,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
     } else {
       // 錢已進銀行：收款即記銀存
       const { rows: [t] } = await client.query(
-        `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, suspense_id, src_type)
+        `INSERT INTO ao_bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, suspense_id, src_type)
          VALUES ($1, $2, 'D', $3, $4, $5, $6, $7, 'SUSP') RETURNING id`,
         [day, bankCode, p.amount, `暫收保費 ${SRC[p.src_type]} ${p.payer}`.trim().slice(0, 100), rcvNo, PAYCOND[p.src_type], s.id]);
       await client.query('UPDATE ao_prem_suspense SET bank_txn_id = $2 WHERE id = $1', [s.id, t.id]);
@@ -285,7 +285,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       const no = await nextNo(client, 'SR', d);
       const bankCode = await defaultBank(client);
       const { rows: [t] } = await client.query(
-        `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, src_type)
+        `INSERT INTO ao_bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, src_type)
          VALUES ($1, $2, 'C', $3, $4, $5, $6, 'SREFUND') RETURNING id`,
         [d, bankCode, p.amount, `溢收退款 ${s.rcv_no.trim()} ${p.payee_name}`.slice(0, 100), no, p.pay_cond]);
       await client.query(
@@ -306,7 +306,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       await assertOpen(client, m.match_date, '取消退款');
       await client.query(`UPDATE ao_susp_match SET status = '作廢', bank_txn_id = NULL, voided_at = now(), void_reason = $2 WHERE id = $1`,
         [id, `${String(reason || '').slice(0, 80)}（${user || ''}）`]);
-      if (m.bank_txn_id) await client.query('DELETE FROM bank_txn WHERE id = $1 AND voucher_no IS NULL', [m.bank_txn_id]);
+      if (m.bank_txn_id) await client.query('DELETE FROM ao_bank_txn WHERE id = $1 AND voucher_no IS NULL', [m.bank_txn_id]);
       await client.query('UPDATE ao_prem_suspense SET refund_amt = refund_amt - $2 WHERE id = $1', [m.susp_id, m.amount]);
       return { id: Number(m.susp_id), status: await refreshStatus(client, m.susp_id, ST.OVER) };
     });
@@ -323,9 +323,9 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       if (c && c.settle_id) throw new DbError(409, '已登錄信用卡撥款，請先取消撥款');
       await assertOpen(client, s.rcv_date, '作廢暫收');
       if (s.bank_txn_id) {
-        const { rows: [t] } = await client.query('SELECT voucher_no FROM bank_txn WHERE id = $1', [s.bank_txn_id]);
+        const { rows: [t] } = await client.query('SELECT voucher_no FROM ao_bank_txn WHERE id = $1', [s.bank_txn_id]);
         if (t && t.voucher_no) throw new DbError(409, `銀存收入已開立傳票 ${t.voucher_no.trim()}`);
-        await client.query('DELETE FROM bank_txn WHERE id = $1', [s.bank_txn_id]);
+        await client.query('DELETE FROM ao_bank_txn WHERE id = $1', [s.bank_txn_id]);
       }
       await client.query(`UPDATE ao_prem_suspense SET status = '作廢', bank_txn_id = NULL, voided_at = now(), void_reason = $2 WHERE id = $1`,
         [id, `${String(reason || '').slice(0, 80)}（${user || ''}）`]);
@@ -411,7 +411,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       const no = await nextNo(client, 'CS', d);
       const bankCode = await defaultBank(client);
       const { rows: [t] } = await client.query(
-        `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, src_type)
+        `INSERT INTO ao_bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, src_type)
          VALUES ($1, $2, 'D', $3, $4, $5, '4', 'CSETTLE') RETURNING id`,
         [d, bankCode, gross - fee, `信用卡撥款 ${acquirer || ''} ${rows.length} 筆`.replace(/\s+/g, ' ').slice(0, 100), no]);
       const { rows: [c] } = await client.query(
@@ -436,7 +436,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       await client.query('UPDATE ao_susp_card SET settle_id = NULL WHERE settle_id = $1', [id]);
       await client.query(`UPDATE ao_card_settle SET status = '作廢', bank_txn_id = NULL, voided_at = now(), void_reason = $2 WHERE id = $1`,
         [id, `${String(reason || '').slice(0, 80)}（${user || ''}）`]);
-      if (c.bank_txn_id) await client.query('DELETE FROM bank_txn WHERE id = $1 AND voucher_no IS NULL', [c.bank_txn_id]);
+      if (c.bank_txn_id) await client.query('DELETE FROM ao_bank_txn WHERE id = $1 AND voucher_no IS NULL', [c.bank_txn_id]);
       return { id, status: '作廢' };
     });
   }
@@ -549,13 +549,13 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       for (const s of rows) {
         if (s.src === '3') continue;
         if (s.bank_txn_id) {
-          await client.query('UPDATE bank_txn SET voucher_no = $1 WHERE id = $2', [v.voucher_no, s.bank_txn_id]);
+          await client.query('UPDATE ao_bank_txn SET voucher_no = $1 WHERE id = $2', [v.voucher_no, s.bank_txn_id]);
           continue;
         }
         // 住火系統寫入、未自動沖銷的暫收：補建銀存收入
         bankCode = bankCode || String(s.bank_code || '').trim() || await defaultBank(client);
         const { rows: [t] } = await client.query(
-          `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, suspense_id, src_type, voucher_no)
+          `INSERT INTO ao_bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, suspense_id, src_type, voucher_no)
            VALUES ($1, $2, 'D', $3, $4, $5, $6, $7, 'SUSP', $8) RETURNING id`,
           [v.vdate, bankCode, s.amount, `暫收保費 ${String(s.payer || '').trim()}`.slice(0, 100), s.rcv_no.trim(), s.pay_cond, s.id, v.voucher_no]);
         await client.query('UPDATE ao_prem_suspense SET bank_txn_id = $2 WHERE id = $1', [s.id, t.id]);
@@ -570,10 +570,10 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
         [v.voucher_no, taipeiToday(), ids]);
     } else if (v.vtype === 'SREFUND') {
       const { rows } = await client.query('UPDATE ao_susp_match SET voucher_no = $1 WHERE id = ANY($2::bigint[]) RETURNING bank_txn_id', [v.voucher_no, ids]);
-      await client.query('UPDATE bank_txn SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, rows.map((r) => r.bank_txn_id).filter(Boolean)]);
+      await client.query('UPDATE ao_bank_txn SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, rows.map((r) => r.bank_txn_id).filter(Boolean)]);
     } else if (v.vtype === 'CSETTLE') {
       const { rows } = await client.query('UPDATE ao_card_settle SET voucher_no = $1 WHERE id = ANY($2::bigint[]) RETURNING bank_txn_id', [v.voucher_no, ids]);
-      await client.query('UPDATE bank_txn SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, rows.map((r) => r.bank_txn_id).filter(Boolean)]);
+      await client.query('UPDATE ao_bank_txn SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, rows.map((r) => r.bank_txn_id).filter(Boolean)]);
     }
   }
 
@@ -606,7 +606,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
 
   return {
     SRC, OPEN_SRC, VTYPES, ST,
-    register, importRows, autoMatch, manualMatch, cancelMatch, setHold, refund, cancelRefund, voidSusp,
+    registerIn, register, importRows, autoMatch, manualMatch, cancelMatch, setHold, refund, cancelRefund, voidSusp,
     list, get, openLedgers, cardPending, cardSettle, cardUnsettle, cardSettles,
     pending, pendingCount, build, writeback, release, closeWarnings,
   };

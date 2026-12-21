@@ -19,6 +19,7 @@
   <button role="tab" data-tab="create" class="on">傳票開立</button>
   <button role="tab" data-tab="vouchers">傳票管理</button>
   <button role="tab" data-tab="susp">暫收管理</button>
+  <button role="tab" data-tab="bank">銀存管理</button>
   <button role="tab" data-tab="pay">理賠付款</button>
   <button role="tab" data-tab="refund">退保費</button>
   <button role="tab" data-tab="comm">佣金</button>
@@ -115,6 +116,43 @@
       <button type="button" id="btnCs">查詢</button>
     </div>
     <div id="csOut"></div>
+  </section>
+
+  <!-- 銀存管理 -->
+  <section id="tab-bank" class="panel hidden">
+    <div class="bar">
+      <label>帳戶 <select id="bkAcct"></select></label>
+      <label>日期 <input id="bkFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="bkTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <button type="button" id="btnBk" class="primary">查詢</button>
+      <button type="button" id="btnBkAcct">帳戶維護…</button>
+    </div>
+    <div id="bkSum" class="summary"></div>
+
+    <h3 class="sec">銀存明細 <small class="hint">收費、付款由各作業自動登錄；利息、手續費、帳戶間轉帳等用「其他異動」登錄，傳票在「傳票開立」一併開立</small></h3>
+    <div class="bar"><button type="button" id="btnBkAdj">其他異動…</button><button type="button" id="btnBkCsv">匯出 CSV</button></div>
+    <div id="bkLed"></div>
+
+    <h3 class="sec">銀行對帳單 <small class="hint">匯入網銀匯出的 CSV／Excel（直接貼上），自動勾稽；對帳單有、帳上沒有的存入可直接立暫收</small></h3>
+    <div class="bar">
+      <label>狀態 <select id="stStatus"><option value="">全部</option><option selected>未勾稽</option><option>已勾稽</option><option>忽略</option></select></label>
+      <button type="button" id="btnSt">查詢</button>
+      <button type="button" id="btnStImp" class="primary">匯入對帳單…</button>
+      <button type="button" id="btnStFmt">欄位設定…</button>
+      <label>日期相差 <input id="stDays" value="3" inputmode="numeric" style="width:40px;text-align:right"> 天內</label>
+      <button type="button" id="btnStAuto">自動勾稽</button>
+    </div>
+    <div id="stOut"></div>
+
+    <h3 class="sec">餘額調節表 <small class="hint">月底：帳上餘額 ＋ 銀行已收公司未記 － 銀行已付公司未記 ＝ 對帳單餘額 ＋ 在途存款 － 未兌現支出；差額 0 才能確認</small></h3>
+    <div class="bar">
+      <label>月份 <input id="rcPeriod" maxlength="5" inputmode="numeric" style="width:70px" placeholder="11512"></label>
+      <label>對帳單月底餘額 <input id="rcBal" inputmode="numeric" style="width:130px;text-align:right" placeholder="空白＝取對帳單"></label>
+      <button type="button" id="btnRc">計算</button>
+      <button type="button" id="btnRcOk" class="primary">確認調節表</button>
+    </div>
+    <div id="rcOut"></div>
+    <div id="rcHist"></div>
   </section>
 
   <!-- 理賠付款 -->
