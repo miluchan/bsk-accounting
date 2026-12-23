@@ -90,7 +90,10 @@ const lastDayOf = (period) => {
   return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
 };
 
-module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiToday, roc, periodOf, trimRow, S }) {
+const { VTYPES } = require('./voucher');
+const vlabel = (t) => (VTYPES[String(t || '').trim()] || {}).label || String(t || '').trim() || '（未開傳票）';
+
+module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiToday, roc, periodOf, trimRow, S, POSTED, subledger }) {
   const n = (v) => Math.round(Number(v) || 0);
 
   async function nextNo(client, prefix, day) {
@@ -521,12 +524,141 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
     return { miss, diffs };
   }
 
+  // ═════════ 月結核對報表 ═════════
+  /**
+   * 一、收款核對：應收保費、暫收保費、銀行存款本月增減（依傳票類別）
+   * 二、銀存帳與總帳核對：差額拆解（期初設定、未登錄銀存的總帳分錄、未入總帳的銀存明細、金額不符）
+   * 三、銀存收支彙總：各帳戶本月依來源
+   * 四、餘額調節表：各帳戶月底（已確認者取確認值）
+   */
+  async function checkReport(period) {
+    return tx(async (client) => {
+      const start = `${period}-01`;
+      const end = lastDayOf(period);
+      const { rows: map } = await client.query(`SELECT map_key, account_code FROM gl_account_map WHERE map_key IN ('AR', 'SUSP', 'BANK')`);
+      const mk = Object.fromEntries(map.map((r) => [r.map_key.trim(), r.account_code.trim()]));
+      const { rows: accts } = await client.query('SELECT * FROM ao_bank_accounts ORDER BY bank_code');
+      const bankCodes = [...new Set(accts.map((a) => a.account_code.trim()))];
+      const codes = [...new Set([mk.AR || '1151', mk.SUSP || '2183', ...bankCodes])];
+      const { rows: names } = await client.query('SELECT code, name FROM gl_accounts WHERE code = ANY($1)', [codes]);
+      const nameOf = Object.fromEntries(names.map((r) => [r.code.trim(), r.name.trim()]));
+
+      // ── 一、科目本月增減（依傳票類別）
+      const { rows: op } = await client.query(
+        `SELECT l.account_code, COALESCE(SUM(l.dr - l.cr), 0)::bigint AS b FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+          WHERE l.account_code = ANY($1) AND v.status = ANY($2) AND v.vdate < $3 GROUP BY l.account_code`, [codes, POSTED, start]);
+      const { rows: mv } = await client.query(
+        `SELECT l.account_code, v.vtype, SUM(l.dr)::bigint AS dr, SUM(l.cr)::bigint AS cr FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+          WHERE l.account_code = ANY($1) AND v.status = ANY($2) AND v.vdate BETWEEN $3 AND $4 GROUP BY l.account_code, v.vtype ORDER BY v.vtype`, [codes, POSTED, start, end]);
+      const { rows: [unp] } = await client.query(
+        `SELECT count(DISTINCT v.voucher_no)::int AS n FROM gl_voucher v JOIN gl_voucher_line l ON l.voucher_no = v.voucher_no
+          WHERE l.account_code = ANY($1) AND v.vdate <= $2 AND v.status NOT IN ('已過帳', '已沖正', '作廢')`, [codes, end]);
+      const acctMove = (code) => {
+        const o = n((op.find((r) => r.account_code.trim() === code) || {}).b);
+        const rows = mv.filter((r) => r.account_code.trim() === code).map((r) => ({ vtype: r.vtype.trim(), label: vlabel(r.vtype), dr: n(r.dr), cr: n(r.cr) }));
+        const dr = rows.reduce((t, r) => t + r.dr, 0); const cr = rows.reduce((t, r) => t + r.cr, 0);
+        return { code, name: nameOf[code] || code, opening: o, rows, dr, cr, closing: o + dr - cr };
+      };
+      const ar = acctMove(mk.AR || '1151');
+      const sl = await subledger('AR', end, client);
+      ar.subledger = sl.total;
+      const susp = acctMove(mk.SUSP || '2183');
+      const banks = bankCodes.map(acctMove);
+      // 勾稽式：銀行存款「收費沖銷」＝應收保費「收費沖銷」；銀行「立暫收」＝暫收「立暫收」中的現金類（信用卡經其他應收款）
+      const pick = (m, t, side) => n((m.rows.find((r) => r.vtype === t) || {})[side]);
+      const checks = [
+        { label: '銀行存款 借「收費沖銷」＝ 應收保費 貸「收費沖銷」', a: banks.reduce((t, b) => t + pick(b, 'RECEIPT', 'dr'), 0), b: pick(ar, 'RECEIPT', 'cr') },
+        { label: '暫收保費 借「暫收沖銷」＝ 應收保費 貸「暫收沖銷」', a: pick(susp, 'SMATCH', 'dr'), b: pick(ar, 'SMATCH', 'cr') },
+        { label: '應收保費 期末 ＝ 子帳合計（依保單）', a: ar.closing, b: ar.subledger },
+      ].map((c) => ({ ...c, ok: c.a === c.b }));
+
+      // ── 二、銀存帳與總帳核對（依總帳科目）
+      const recon = [];
+      for (const code of bankCodes) {
+        const list = accts.filter((a) => a.account_code.trim() === code);
+        const gl = banks.find((b) => b.code === code).closing;
+        let book = 0; let opening = 0;
+        for (const a of list) { book += await bookBalance(client, a.bank_code.trim(), end); opening += n(a.opening_balance); }
+        const bankList = list.map((a) => a.bank_code.trim());
+        const { rows: unlinked } = await client.query(
+          `SELECT v.voucher_no, v.vdate, v.vtype, v.summary, SUM(l.dr - l.cr)::bigint AS amt FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+            WHERE l.account_code = $1 AND v.status = ANY($2) AND v.vdate <= $3
+              AND NOT EXISTS (SELECT 1 FROM ao_bank_txn t WHERE t.voucher_no = v.voucher_no AND t.bank_code = ANY($4))
+            GROUP BY v.voucher_no, v.vdate, v.vtype, v.summary HAVING SUM(l.dr - l.cr) <> 0 ORDER BY v.vdate, v.voucher_no`, [code, POSTED, end, bankList]);
+        const { rows: notGl } = await client.query(
+          `SELECT t.id, t.txn_date, t.bank_code, t.dc, t.amount, t.summary, t.ref_no, t.voucher_no, v.status AS vstatus, v.vdate
+             FROM ao_bank_txn t JOIN ao_bank_accounts a ON a.bank_code = t.bank_code LEFT JOIN gl_voucher v ON v.voucher_no = t.voucher_no
+            WHERE t.bank_code = ANY($1) AND t.txn_date <= $2 AND (a.opening_date IS NULL OR t.txn_date >= a.opening_date)
+              AND (v.voucher_no IS NULL OR NOT (v.status = ANY($3)) OR v.vdate > $2)
+            ORDER BY t.txn_date, t.id`, [bankList, end, POSTED]);
+        const { rows: mism } = await client.query(
+          `SELECT v.voucher_no, v.vdate, v.vtype,
+                  (SELECT COALESCE(SUM(l.dr - l.cr), 0) FROM gl_voucher_line l WHERE l.voucher_no = v.voucher_no AND l.account_code = $1)::bigint AS gl,
+                  (SELECT COALESCE(SUM(CASE t.dc WHEN 'D' THEN t.amount ELSE -t.amount END), 0) FROM ao_bank_txn t WHERE t.voucher_no = v.voucher_no AND t.bank_code = ANY($2))::bigint AS book
+             FROM gl_voucher v
+            WHERE v.status = ANY($3) AND v.vdate <= $4 AND EXISTS (SELECT 1 FROM ao_bank_txn t WHERE t.voucher_no = v.voucher_no AND t.bank_code = ANY($2))`,
+          [code, bankList, POSTED, end]);
+        // 期初日前、已入總帳的銀存明細（已含在帳戶期初餘額裡）
+        const { rows: [pre] } = await client.query(
+          `SELECT COALESCE(SUM(CASE t.dc WHEN 'D' THEN t.amount ELSE -t.amount END), 0)::bigint AS s
+             FROM ao_bank_txn t JOIN ao_bank_accounts a ON a.bank_code = t.bank_code JOIN gl_voucher v ON v.voucher_no = t.voucher_no
+            WHERE t.bank_code = ANY($1) AND a.opening_date IS NOT NULL AND t.txn_date < a.opening_date AND v.status = ANY($2) AND v.vdate <= $3`,
+          [bankList, POSTED, end]);
+        const sumP = n(pre.s);
+        const mismatch = mism.filter((r) => n(r.gl) !== n(r.book)).map((r) => ({ voucher_no: r.voucher_no.trim(), vdate: r.vdate, label: vlabel(r.vtype), gl: n(r.gl), book: n(r.book), diff: n(r.gl) - n(r.book) }));
+        const sumU = unlinked.reduce((t, r) => t + n(r.amt), 0);
+        const sumN = notGl.reduce((t, r) => t + (r.dc.trim() === 'D' ? n(r.amount) : -n(r.amount)), 0);
+        const sumM = mismatch.reduce((t, r) => t + r.diff, 0);
+        const explained = sumU + sumM + sumP - opening - sumN;
+        recon.push({
+          code, name: nameOf[code] || code, accounts: bankList, gl, book, diff: gl - book, opening, unlinked_total: sumU, not_gl_total: sumN, mismatch_total: sumM, pre_opening_total: sumP,
+          residual: gl - book - explained,
+          unlinked: unlinked.map((r) => ({ voucher_no: r.voucher_no.trim(), vdate: r.vdate, label: vlabel(r.vtype), summary: String(r.summary || '').trim(), amount: n(r.amt) })),
+          not_gl: notGl.map((r) => ({ ...trimRow(r), id: Number(r.id), amount: n(r.amount), reason: !r.voucher_no ? '未開傳票' : r.vdate > end ? '傳票日在月底後' : `傳票${String(r.vstatus).trim()}` })),
+          mismatch,
+        });
+      }
+
+      // ── 三、銀存收支彙總（各帳戶、本月、依來源）
+      const { rows: txns } = await client.query(
+        `SELECT t.bank_code, t.dc, t.amount, t.src_type, t.suspense_id, v.vtype FROM ao_bank_txn t LEFT JOIN gl_voucher v ON v.voucher_no = t.voucher_no
+          WHERE t.txn_date BETWEEN $1 AND $2`, [start, end]);
+      const flow = [];
+      for (const a of accts) {
+        const code = a.bank_code.trim();
+        const my = txns.filter((t) => t.bank_code.trim() === code);
+        const groups = new Map();
+        for (const t of my) {
+          const lab = SRC_LABEL[t.src_type.trim()] || (t.vtype ? vlabel(t.vtype) : t.suspense_id ? '收費（線上繳費）' : t.dc.trim() === 'C' ? '付款' : '收費');
+          const k = `${t.dc.trim()}|${lab}`;
+          const g = groups.get(k) || { dc: t.dc.trim(), label: lab, count: 0, amount: 0 };
+          g.count += 1; g.amount += n(t.amount);
+          groups.set(k, g);
+        }
+        const prev = new Date(Date.parse(start) - 86400000).toISOString().slice(0, 10);
+        flow.push({ bank_code: code, bank_name: a.bank_name.trim(), opening: await bookBalance(client, code, prev), closing: await bookBalance(client, code, end),
+          rows: [...groups.values()].sort((x, y) => x.dc.localeCompare(y.dc) || y.amount - x.amount) });
+      }
+
+      // ── 四、餘額調節表
+      const rc = [];
+      for (const a of accts.filter((x) => x.active)) {
+        const code = a.bank_code.trim();
+        const { rows: [c] } = await client.query('SELECT * FROM ao_bank_recon WHERE bank_code = $1 AND period = $2', [code, period]);
+        const { rows: [st] } = await client.query('SELECT count(*)::int AS n FROM ao_bank_stmt WHERE bank_code = $1 AND txn_date BETWEEN $2 AND $3', [code, start, end]);
+        const r = await reconCalc(client, code, period, null);
+        rc.push({ ...r, items: undefined, confirmed: c ? { by: c.confirmed_by.trim(), at: c.confirmed_at } : null, stmt_lines: st.n, ...{ detail: r.items } });
+      }
+      return { period, start, end, unposted: unp.n, ar, susp, banks, checks, recon, flow, rc };
+    });
+  }
+
   return {
     ADJ, SRC_LABEL, DEFAULT_FMT,
     listAccounts, saveAccount, saveFormat, ledger, addAdjust, cancelAdjust,
     importStmt, listStmt, link, unlink, ignore, autoLink, openTxns, stmtToSusp,
     recon, confirmRecon, cancelRecon, listRecon,
-    pending, build, writeback, closeStatus,
+    pending, build, writeback, closeStatus, checkReport,
   };
 };
 

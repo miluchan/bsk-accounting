@@ -146,3 +146,9 @@ input.alloc { width: 100px; text-align: right; }
 table.recon td.lbl { width: 60%; }
 table.recon tr.tot td { font-weight: 700; border-top: 2px solid #999; }
 table.recon tr.item td { color: #555; font-size: 13px; padding-left: 28px; }
+
+.ck h4 { margin: 18px 0 6px; color: var(--maroon); }
+.ck .okv { color: var(--ok); font-weight: 600; }
+.ck .ngv { color: var(--bad); font-weight: 600; }
+.ck table.t td.lbl { width: 46%; }
+.ck .formula { background: #f6f3f1; border-radius: 4px; padding: 8px 12px; margin: 6px 0; font-size: 13.5px; }

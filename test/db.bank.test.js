@@ -123,4 +123,24 @@ test('銀存管理整合流程', async () => {
   assert.strictEqual(bk.status, 'na');
   assert.match(bk.detail, /未確認：B001、B002/);
   assert.match(bk.detail, /差 -1000000/);
+
+  // 月結核對報表
+  const rp = ok(await acct('GET', { op: 'bankcheck', period: rocPm }));
+  const r13 = rp.recon.find((x) => x.code === '1113');
+  assert.deepStrictEqual([r13.opening, r13.diff, r13.residual], [1000000, -1000000, 0]);
+  assert.deepStrictEqual(r13.not_gl, []);
+  assert.ok(rp.checks.every((c) => c.ok), JSON.stringify(rp.checks));
+  const f1 = rp.flow.find((x) => x.bank_code === 'B001');
+  assert.deepStrictEqual(f1.rows.map((r) => [r.dc, r.label, r.amount]),
+    [['C', '帳戶間轉帳', 200000], ['C', '銀行手續費', 30], ['D', '立暫收', 5000 + 8888 + 700], ['D', '利息收入', 120]]);
+  assert.strictEqual(rp.susp.closing, -(5000 + 8888 + 700));
+  assert.strictEqual(rp.rc.find((x) => x.bank_code === 'B001').diff, 0);
+
+  // 從月中開始對帳：期初日改為 15 日、期初餘額＝14 日帳上餘額 → 前半月的明細算在期初裡，核對仍為 0
+  ok(await acct('POST', { op: 'bankacct', bank_code: 'B001', bank_name: '第一銀行 營業部', account_no: '12345678901', account_code: '1113', is_default: true, purpose: '收款',
+    opening_date: rocOf(d(15)), opening_balance: 1000000 + 5000 + 120 - 30 }));
+  const rp2 = ok(await acct('GET', { op: 'bankcheck', period: rocPm }));
+  const r2 = rp2.recon.find((x) => x.code === '1113');
+  assert.deepStrictEqual([r2.pre_opening_total, r2.residual], [5000 + 120 - 30, 0]);
+  assert.strictEqual(rp2.rc.find((x) => x.bank_code === 'B001').book_balance, 805790 + 8888);
 });

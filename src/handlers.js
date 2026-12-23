@@ -492,6 +492,7 @@ const handlers = {
         if (sb !== null && !Number.isInteger(sb)) throw new HttpError(400, '對帳單餘額需為整數');
         return ok(await db.bank.recon(txt(query.bank_code, 8), per, sb));
       }
+      case 'bankcheck': return ok(await db.bank.checkReport(period(query.period)));
       case 'reconlist': return ok(await db.bank.listRecon(txt(query.bank_code, 8)));
       case 'susplist': {
         const [f, t] = range(query, 366);

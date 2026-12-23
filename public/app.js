@@ -1643,6 +1643,7 @@
     $('bkFrom').value = roc(monthStart); $('bkTo').value = roc(today);
     const pm = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 2, 1)).toISOString().slice(0, 10);
     $('rcPeriod').value = rocP5(pm);
+    $('ckPeriod').value = rocP5(pm);
     loadBankAccts().then(loadBank).catch((e) => toast(e.message, true));
   }
   async function loadBank() {
@@ -1860,6 +1861,73 @@
       busy(b, async () => { await post({ op: 'reconcancel', bank_code: bkCode(), period: rocP5(`${b.dataset.p}-01`) }); await loadReconHist(); });
     }));
   }
+
+  // 月結核對報表
+  let bkCkData = null;
+  const bkOkMark = (ok) => (ok ? '<span class="okv">✓ 相符</span>' : '<span class="ngv">✗ 不符</span>');
+  const bkSigned = (v) => (v < 0 ? `(${num(-v)})` : num(v || 0));
+  function bkCkHtml(d) {
+    const p5 = rocP5(d.start);
+    const acctTbl = (m, credit) => {
+      const show = (v) => num((credit ? -v : v) || 0);
+      return `<table class="t recon"><tbody>
+        <tr><td class="lbl">期初餘額（${rocShow(d.start)} 前）</td><td></td><td class="n money">${show(m.opening)}</td></tr>
+        ${m.rows.map((r) => `<tr class="item"><td>${esc(r.label)}</td><td class="n">${r.dr ? `借 ${num(r.dr)}` : ''}</td><td class="n">${r.cr ? `貸 ${num(r.cr)}` : ''}</td></tr>`).join('') || '<tr class="item"><td colspan="3">本月無異動</td></tr>'}
+        <tr><td class="lbl">本月合計</td><td class="n">借 ${num(m.dr)}</td><td class="n">貸 ${num(m.cr)}</td></tr>
+        <tr class="tot"><td>期末餘額（${rocShow(d.end)}）${credit ? '（貸方）' : ''}</td><td></td><td class="n money">${show(m.closing)}</td></tr></tbody></table>`;
+    };
+    const one = (r) => `<table class="t recon"><tbody>
+      <tr><td class="lbl">總帳 ${esc(r.code)} ${esc(r.name)} 期末</td><td class="n money">${num(r.gl)}</td></tr>
+      <tr><td class="lbl">銀存帳期末（${esc(r.accounts.join('、'))}，含期初餘額）</td><td class="n money">${num(r.book)}</td></tr>
+      <tr class="tot"><td>差額（總帳 − 銀存帳）</td><td class="n money">${bkSigned(r.diff)}</td></tr>
+      <tr class="item"><td>① 減：帳戶期初餘額設定（銀存帳有、總帳由開帳等傳票記錄）</td><td class="n">${bkSigned(-r.opening)}</td></tr>
+      <tr class="item"><td>② 加：總帳有、未登錄銀存的分錄（開帳、人工傳票等）</td><td class="n">${bkSigned(r.unlinked_total)}</td></tr>
+      <tr class="item"><td>③ 減：銀存有、未入總帳的明細（未開傳票、未過帳）</td><td class="n">${bkSigned(-r.not_gl_total)}</td></tr>
+      <tr class="item"><td>④ 加：傳票金額與銀存明細不符</td><td class="n">${bkSigned(r.mismatch_total)}</td></tr>
+      ${r.pre_opening_total ? `<tr class="item"><td>⑤ 加：帳戶期初日前已入總帳的銀存明細（已含在期初餘額）</td><td class="n">${bkSigned(r.pre_opening_total)}</td></tr>` : ''}
+      <tr class="tot"><td>未能解釋的差額</td><td class="n money">${r.residual === 0 ? '0 ✓' : `<span class="ngv">${bkSigned(r.residual)}</span>`}</td></tr></tbody></table>
+      ${r.unlinked.length ? `<p><b>② 明細</b></p><table class="t"><thead><tr><th>傳票日</th><th>傳票號碼</th><th>類別</th><th>摘要</th><th class="n">金額</th></tr></thead><tbody>
+        ${r.unlinked.map((x) => `<tr><td>${rocShow(x.vdate)}</td><td class="mono">${esc(x.voucher_no)}</td><td>${esc(x.label)}</td><td>${esc(x.summary)}</td><td class="n">${bkSigned(x.amount)}</td></tr>`).join('')}</tbody></table>` : ''}
+      ${r.not_gl.length ? `<p><b>③ 明細</b></p><table class="t"><thead><tr><th>日期</th><th>帳戶</th><th>單號</th><th>摘要</th><th class="n">存入</th><th class="n">提出</th><th>原因</th></tr></thead><tbody>
+        ${r.not_gl.map((x) => `<tr><td>${rocShow(x.txn_date)}</td><td>${esc(x.bank_code)}</td><td class="mono">${esc(x.ref_no)}</td><td>${esc(x.summary)}</td><td class="n">${x.dc === 'D' ? num(x.amount) : ''}</td><td class="n">${x.dc === 'C' ? num(x.amount) : ''}</td><td>${esc(x.reason)}</td></tr>`).join('')}</tbody></table>` : ''}
+      ${r.mismatch.length ? `<p><b>④ 明細</b></p><table class="t"><thead><tr><th>傳票號碼</th><th>類別</th><th class="n">傳票</th><th class="n">銀存</th><th class="n">差</th></tr></thead><tbody>
+        ${r.mismatch.map((x) => `<tr><td class="mono">${esc(x.voucher_no)}</td><td>${esc(x.label)}</td><td class="n">${bkSigned(x.gl)}</td><td class="n">${bkSigned(x.book)}</td><td class="n">${bkSigned(x.diff)}</td></tr>`).join('')}</tbody></table>` : ''}`;
+    const rcOne = (r) => `<table class="t recon"><tbody>
+      <tr><td class="lbl">帳上餘額</td><td class="n money">${num(r.book_balance)}</td><td class="lbl">對帳單餘額${r.stmt_last_date ? `（${rocShow(r.stmt_last_date)}）` : ''}</td><td class="n money">${r.stmt_balance === null ? '—' : num(r.stmt_balance)}</td></tr>
+      <tr><td>加：銀行已收、公司未記</td><td class="n">${num(r.bank_d)}</td><td>加：在途存款</td><td class="n">${num(r.in_transit)}</td></tr>
+      <tr><td>減：銀行已付、公司未記</td><td class="n">${num(r.bank_c)}</td><td>減：未兌現支出</td><td class="n">${num(r.outstanding)}</td></tr>
+      <tr class="tot"><td>調整後</td><td class="n money">${num(r.adj_book)}</td><td>調整後</td><td class="n money">${r.adj_bank === null ? '—' : num(r.adj_bank)}</td></tr></tbody></table>
+      <p>${r.stmt_lines ? `本月對帳單 ${r.stmt_lines} 列；` : '<span class="warn">本月尚未匯入對帳單</span>；'}${r.diff === null ? '沒有對帳單餘額' : r.diff === 0 ? '<span class="okv">差額 0</span>' : `<span class="ngv">差額 ${bkSigned(r.diff)}</span>`}；${r.confirmed ? `已確認（${esc(r.confirmed.by)} ${esc(String(r.confirmed.at).slice(0, 10))}）` : '<span class="warn">未確認</span>'}</p>`;
+    return `<div class="ck">
+      <h2 style="margin:4px 0">藍天產險　銀行存款月結核對報表　民國 ${Number(p5.slice(0, 3))} 年 ${Number(p5.slice(3))} 月</h2>
+      <p class="hint">期間 ${rocShow(d.start)}～${rocShow(d.end)}；總帳數字只含已過帳傳票${d.unposted ? `（<span class="warn">相關科目還有 ${d.unposted} 張傳票未過帳</span>）` : ''}。</p>
+      <h4>一、收款核對</h4>
+      <div class="formula">應收保費：期初 ＋ 出單（借）－ 收款（貸）＝ 期末 ＝ 子帳（未收保單）；收款分兩條路：線上繳費入帳即沖銷（收費沖銷：借 銀行存款／貸 應收保費），或先立暫收再沖銷（立暫收：借 銀行存款／貸 暫收保費；暫收沖銷：借 暫收保費／貸 應收保費）。</div>
+      <table class="t"><thead><tr><th>勾稽</th><th class="n">左</th><th class="n">右</th><th>結果</th></tr></thead><tbody>
+        ${d.checks.map((c) => `<tr><td>${esc(c.label)}</td><td class="n">${num(c.a)}</td><td class="n">${num(c.b)}</td><td>${bkOkMark(c.ok)}</td></tr>`).join('')}</tbody></table>
+      <div class="fs-grid"><div><p><b>${esc(d.ar.code)} ${esc(d.ar.name)}</b></p>${acctTbl(d.ar)}<p>子帳合計 ${num(d.ar.subledger)}　${bkOkMark(d.ar.subledger === d.ar.closing)}</p></div>
+        <div><p><b>${esc(d.susp.code)} ${esc(d.susp.name)}</b></p>${acctTbl(d.susp, true)}</div></div>
+      ${d.banks.map((b) => `<p><b>${esc(b.code)} ${esc(b.name)}</b></p>${acctTbl(b)}`).join('')}
+      <h4>二、銀存帳與總帳核對</h4>
+      <div class="formula">總帳銀行存款 − 銀存帳 ＝ ② − ① − ③ ＋ ④（＋ ⑤）；「未能解釋的差額」應為 0。① 和 ② 通常互相抵銷（例如開帳傳票記入銀行存款、帳戶期初餘額也設同一金額）。</div>
+      ${d.recon.map(one).join('')}
+      <h4>三、銀存收支彙總（本月）</h4>
+      ${d.flow.map((f) => `<p><b>${esc(f.bank_code)} ${esc(f.bank_name)}</b>　期初 ${num(f.opening)}　期末 ${num(f.closing)}</p>
+        ${f.rows.length ? `<table class="t"><thead><tr><th>存提</th><th>來源</th><th class="n">筆數</th><th class="n">金額</th></tr></thead><tbody>
+          ${f.rows.map((r) => `<tr><td>${r.dc === 'D' ? '存入' : '提出'}</td><td>${esc(r.label)}</td><td class="n">${r.count}</td><td class="n">${num(r.amount)}</td></tr>`).join('')}
+          <tr class="tot"><td colspan="3">存入合計／提出合計</td><td class="n">${num(f.rows.filter((r) => r.dc === 'D').reduce((t, r) => t + r.amount, 0))}／${num(f.rows.filter((r) => r.dc === 'C').reduce((t, r) => t + r.amount, 0))}</td></tr></tbody></table>` : '<p class="hint">本月無異動</p>'}`).join('')}
+      <h4>四、餘額調節表（月底）</h4>
+      ${d.rc.map((r) => `<p><b>${esc(r.bank_code)} ${esc(r.bank_name)}</b></p>${rcOne(r)}`).join('')}
+      <p class="hint">列印時間 ${new Date().toLocaleString('zh-TW')}</p></div>`;
+  }
+  $('btnCk').onclick = (e) => busy(e.target, async () => {
+    bkCkData = await get('bankcheck', { period: $('ckPeriod').value });
+    $('ckOut').innerHTML = bkCkHtml(bkCkData);
+  });
+  $('btnCkPrint').onclick = () => {
+    if (!bkCkData) return toast('請先產生報表', true);
+    printHtml('銀行存款月結核對報表', bkCkHtml(bkCkData));
+  };
 
   // ═════════ 登入（由產險系統選單帶 ?sso= 進入） ═════════
   async function boot() {

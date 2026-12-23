@@ -129,6 +129,10 @@ test('暫收管理整合流程', async () => {
   assert.strictEqual(Math.abs(bal('2183')), 8000);
   assert.strictEqual(bal('1143'), 0);
   assert.strictEqual(bal('1151'), 0);
+  const chk = ok(await acct('GET', { op: 'bankcheck', period: today.slice(0, 4) - 1911 + today.slice(5, 7) }));
+  assert.ok(chk.checks.every((c) => c.ok), JSON.stringify(chk.checks));
+  assert.ok(chk.checks[0].a > 0);
+  assert.strictEqual(chk.recon[0].residual, 0);
 
   // ⑥ 已開傳票的沖銷不能取消；沖正後才能取消 → 帳款回未收
   s2 = ok(await acct('GET', { op: 'susp', id: r2.id }));

@@ -57,7 +57,7 @@ const POSTED = ['已過帳', '已沖正'];
 
 /** 暫收管理（第五階段） */
 const S = require('./suspense')({ tx, q, DbError, assertOpen, closedSet, taipeiToday, roc, periodOf, trimRow });
-const B = require('./bank')({ tx, q, DbError, assertOpen, closedSet, taipeiToday, roc, periodOf, trimRow, S });
+const B = require('./bank')({ tx, q, DbError, assertOpen, closedSet, taipeiToday, roc, periodOf, trimRow, S, POSTED, subledger });
 const VORDER = { ISSUE: 0, SUSPIN: 1, RECEIPT: 2, SMATCH: 3, CSETTLE: 4, SREFUND: 5, CLAIM: 6, PAYMENT: 7, COMMIT: 8, CPAY: 9, REFUND: 10, BANKADJ: 11 };
 /** 組全部傳票：業務帳款＋暫收 */
 function buildAll(p, gl) {
