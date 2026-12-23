@@ -75,6 +75,18 @@ test('銀存管理整合流程', async () => {
   const im = ok(await acct('POST', { op: 'stmtimport', bank_code: 'B001', text }));
   assert.deepStrictEqual([im.added, im.skipped], [5, 0]);
   assert.deepStrictEqual(ok(await acct('POST', { op: 'stmtimport', bank_code: 'B001', text })).added, 0);
+  // 重新匯出、餘額欄不同 → 仍視為重複，只更新餘額
+  const re = ok(await acct('POST', { op: 'stmtimport', bank_code: 'B001', text: text.replace('"1,005,120"', '"1,005,121"') }));
+  assert.deepStrictEqual([re.added, re.rebalanced], [0, 1]);
+  let bl = ok(await acct('GET', { op: 'stmtlist', bank_code: 'B001', from: rocOf(first), to: rocOf(lastDay) }));
+  assert.deepStrictEqual(bl.filter((x) => x.bal_break).map((x) => x.amount), [120, 30]);
+  ok(await acct('POST', { op: 'stmtimport', bank_code: 'B001', text }));
+  // 舊版造成的重複列：標示、可一次刪除
+  await db.getPool().query(`INSERT INTO ao_bank_stmt (bank_code, batch_no, line_no, txn_date, dc, amount, balance, summary, ref)
+    SELECT bank_code, 'BSX', line_no, txn_date, dc, amount, balance + 1, summary, ref FROM ao_bank_stmt WHERE bank_code = 'B001' AND amount = 120`);
+  bl = ok(await acct('GET', { op: 'stmtlist', bank_code: 'B001', from: rocOf(first), to: rocOf(lastDay) }));
+  assert.deepStrictEqual(bl.filter((x) => x.dup).map((x) => x.amount), [120]);
+  assert.strictEqual(ok(await acct('POST', { op: 'stmtdelete', bank_code: 'B001', dup: true, from: rocOf(first), to: rocOf(lastDay) })).deleted, 1);
 
   const au = ok(await acct('POST', { op: 'stmtauto', bank_code: 'B001', from: rocOf(first), to: rocOf(lastDay), days: 3 }));
   assert.deepStrictEqual([au.checked, au.linked], [5, 4]);

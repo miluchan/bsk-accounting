@@ -1748,13 +1748,23 @@
     $('stOut').innerHTML = bsRows.length ? `<div class="wrap"><table class="t"><thead><tr><th>交易日</th><th>摘要</th><th>備註</th><th class="n">存入</th><th class="n">提出</th><th class="n">餘額</th><th>狀態</th><th>勾稽的銀存明細</th><th></th></tr></thead><tbody>
       ${bsRows.map((s, i) => `<tr${s.status === '忽略' ? ' class="muted"' : ''}><td>${rocShow(s.txn_date)}</td><td>${esc(s.summary)}</td><td class="mono">${esc(s.ref)}</td>
         <td class="n">${s.dc === 'D' ? num(s.amount) : ''}</td><td class="n">${s.dc === 'C' ? num(s.amount) : ''}</td><td class="n">${s.balance === null ? '' : num(s.balance)}</td>
-        <td>${tag(s.status)}${s.ignore_reason ? `<br><small>${esc(s.ignore_reason)}</small>` : ''}</td>
+        <td>${tag(s.status)}${s.ignore_reason ? `<br><small>${esc(s.ignore_reason)}</small>` : ''}${s.dup ? '<br><small class="ngv">可能重複匯入</small>' : ''}${s.bal_break ? '<br><small class="warn">餘額不連續</small>' : ''}</td>
         <td>${s.txns.map((t) => `<small class="mono">${esc(t.ref_no || t.id)}</small> <small>${num(t.amount)}</small>`).join('<br>')}</td>
-        <td>${s.status === '未勾稽' ? `<button class="small primary stLink" data-i="${i}">勾稽</button> ${s.dc === 'D' ? `<button class="small stSusp" data-i="${i}">立暫收</button> ` : ''}<button class="small stAdj" data-i="${i}">其他異動</button> <button class="small stIgn" data-i="${i}">忽略</button>`
-          : `<button class="small danger stUn" data-i="${i}">取消</button>`}</td></tr>`).join('')}</tbody></table></div>` : empty('查無對帳單資料');
+        <td>${s.status === '未勾稽' ? `<button class="small primary stLink" data-i="${i}">勾稽</button> ${s.dc === 'D' ? `<button class="small stSusp" data-i="${i}">立暫收</button> ` : ''}<button class="small stAdj" data-i="${i}">其他異動</button> <button class="small stIgn" data-i="${i}">忽略</button> <button class="small danger stDel" data-i="${i}">刪除</button>`
+          : `<button class="small danger stUn" data-i="${i}">取消</button>${s.status === '忽略' ? ` <button class="small danger stDel" data-i="${i}">刪除</button>` : ''}`}</td></tr>`).join('')}</tbody></table></div>` : empty('查無對帳單資料');
+    const nd = bsRows.filter((x) => x.dup).length; const nb = bsRows.filter((x) => x.bal_break).length;
+    if (nd || nb) $('stOut').insertAdjacentHTML('afterbegin', `<p class="warn">${nd ? `有 ${nd} 列可能是重複匯入（同日、同金額、同摘要的列已存在）。` : ''}${nb ? `有 ${nb} 列餘額不連續（前一列餘額 ± 本列金額 ≠ 本列餘額），請核對對帳單是否漏列或餘額欄有誤。` : ''}</p>`);
   }
   $('btnSt').onclick = (e) => busy(e.target, loadStmt);
   $('stStatus').onchange = () => loadStmt().catch((e) => toast(e.message, true));
+  $('btnStDup').onclick = (e) => {
+    const n = bsRows.filter((x) => x.dup).length;
+    if (!confirm(`刪除查詢區間內「可能重複匯入」的未勾稽對帳單列${n ? `（目前畫面 ${n} 列）` : ''}？`)) return;
+    busy(e.target, async () => {
+      const d = await post({ op: 'stmtdelete', bank_code: bkCode(), dup: true, from: $('bkFrom').value, to: $('bkTo').value });
+      toast(`已刪除 ${d.deleted} 列`); await loadStmt();
+    });
+  };
   $('btnStAuto').onclick = (e) => busy(e.target, async () => {
     const d = await post({ op: 'stmtauto', bank_code: bkCode(), from: $('bkFrom').value, to: $('bkTo').value, days: $('stDays').value });
     toast(`檢查 ${d.checked} 列，自動勾稽 ${d.linked} 列`); await loadBank();
@@ -1781,7 +1791,7 @@
       <div class="form-actions"><button type="button" id="stGo" class="primary">匯入</button></div>`, true);
     $('stGo').onclick = (ev) => busy(ev.target, async () => {
       const d = await post({ op: 'stmtimport', bank_code: bkCode(), text: $('stText').value });
-      $('modal').classList.add('hidden'); toast(`已匯入 ${d.added} 列${d.skipped ? `，略過重複 ${d.skipped} 列` : ''}`); await loadStmt();
+      $('modal').classList.add('hidden'); toast(`已匯入 ${d.added} 列${d.skipped ? `，略過重複 ${d.skipped} 列` : ''}${d.rebalanced ? `（其中 ${d.rebalanced} 列更新餘額）` : ''}`); await loadStmt();
     });
   };
   $('stOut').addEventListener('click', (e) => {
@@ -1789,6 +1799,10 @@
     if (!t.dataset.i) return;
     const s = bsRows[Number(t.dataset.i)];
     if (t.classList.contains('stAdj')) return openAdj(s);
+    if (t.classList.contains('stDel')) {
+      if (!confirm(`刪除這列對帳單？\n${rocShow(s.txn_date)} ${s.summary} ${num(s.amount)}`)) return;
+      return busy(t, async () => { await post({ op: 'stmtdelete', bank_code: bkCode(), ids: [s.id] }); toast('已刪除'); await loadStmt(); });
+    }
     if (t.classList.contains('stIgn')) {
       const reason = prompt('忽略這列對帳單（不需入帳，例如銀行當日沖回）。請輸入原因：');
       if (!reason || !reason.trim()) return;
@@ -1829,7 +1843,7 @@
 
   // 餘額調節表
   const rcRow = (label, v, cls = '') => `<tr class="${cls}"><td class="lbl">${label}</td><td class="n money">${v === null ? '—' : num(v)}</td></tr>`;
-  const rcItems = (list, f) => list.map((x) => `<tr class="item"><td>${rocShow(x.txn_date)} ${esc(x.summary)} <span class="mono">${esc(x[f] || '')}</span></td><td class="n">${num(x.amount)}</td></tr>`).join('');
+  const rcItems = (list, f) => list.map((x) => `<tr class="item"><td>${rocShow(x.txn_date)} ${esc(x.summary)} <span class="mono">${esc(x[f] || '')}</span>${x.dup ? ' <small class="ngv">可能重複匯入</small>' : ''}</td><td class="n">${num(x.amount)}</td></tr>`).join('');
   async function calcRecon() {
     const r = await get('recon', { bank_code: bkCode(), period: $('rcPeriod').value, stmt_balance: $('rcBal').value.replace(/,/g, '') });
     $('rcOut').innerHTML = `<div class="fs-grid"><div><h4>公司帳</h4><table class="t recon"><tbody>

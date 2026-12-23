@@ -152,3 +152,4 @@ table.recon tr.item td { color: #555; font-size: 13px; padding-left: 28px; }
 .ck .ngv { color: var(--bad); font-weight: 600; }
 .ck table.t td.lbl { width: 46%; }
 .ck .formula { background: #f6f3f1; border-radius: 4px; padding: 8px 12px; margin: 6px 0; font-size: 13.5px; }
+.ngv { color: var(--bad); font-weight: 600; }

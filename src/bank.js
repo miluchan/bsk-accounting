@@ -244,38 +244,80 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       if (!rows.length) throw new DbError(400, '沒有資料');
       if (rows.length > 2000) throw new DbError(400, '一次最多 2000 行');
       if (a.opening_date && rows.some((r) => r.txn_date < String(a.opening_date).slice(0, 10))) throw new DbError(400, '對帳單日期早於帳戶期初日');
-      const key = (r) => [r.txn_date, r.dc, r.amount, r.balance ?? '', r.summary, r.ref].join('|');
+      // 重複判斷不看餘額欄（重新匯出時餘額可能修正過）；同一天完全相同的列依出現次數比對
+      const key = (r) => [r.txn_date, r.dc, r.amount, r.summary, r.ref].join('|');
       const { rows: old } = await client.query(
-        `SELECT txn_date, dc, amount, balance, summary, ref FROM ao_bank_stmt WHERE bank_code = $1 AND txn_date BETWEEN $2 AND $3`,
+        `SELECT id, txn_date, dc, amount, balance, summary, ref FROM ao_bank_stmt WHERE bank_code = $1 AND txn_date BETWEEN $2 AND $3 ORDER BY id`,
         [code, rows.reduce((m, r) => (r.txn_date < m ? r.txn_date : m), rows[0].txn_date), rows.reduce((m, r) => (r.txn_date > m ? r.txn_date : m), rows[0].txn_date)]);
       const have = new Map();
       for (const o of old) {
         const k = key({ txn_date: String(o.txn_date).slice(0, 10), dc: o.dc.trim(), amount: n(o.amount), balance: o.balance === null ? null : n(o.balance), summary: o.summary.trimEnd(), ref: o.ref.trimEnd() });
-        have.set(k, (have.get(k) || 0) + 1);
+        if (!have.has(k)) have.set(k, []);
+        have.get(k).push(o);
       }
       const batch = await nextNo(client, 'BS', taipeiToday());
-      let added = 0; let skipped = 0;
+      let added = 0; let skipped = 0; let rebal = 0;
       for (const r of rows) {
         const k = key(r);
-        if (have.get(k)) { have.set(k, have.get(k) - 1); skipped += 1; continue; }
+        const same = have.get(k);
+        if (same && same.length) {
+          const o = same.shift();
+          skipped += 1;
+          if (r.balance !== null && (o.balance === null || n(o.balance) !== r.balance)) {
+            await client.query('UPDATE ao_bank_stmt SET balance = $2 WHERE id = $1', [o.id, r.balance]);
+            rebal += 1;
+          }
+          continue;
+        }
         await client.query(
           `INSERT INTO ao_bank_stmt (bank_code, batch_no, line_no, txn_date, dc, amount, balance, summary, ref, imported_by)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
           [code, batch, r.line, r.txn_date, r.dc, r.amount, r.balance, r.summary, r.ref, user || '']);
         added += 1;
       }
-      return { batch_no: batch, added, skipped };
+      return { batch_no: batch, added, skipped, rebalanced: rebal };
     });
   }
 
+  /** 對帳單列；附「餘額不連續」「可能重複匯入」提示 */
   async function listStmt(code, from, to, status) {
     const rows = await q(
       `SELECT s.*, COALESCE((SELECT json_agg(json_build_object('id', t.id, 'txn_date', t.txn_date, 'amount', t.amount, 'summary', t.summary, 'ref_no', t.ref_no) ORDER BY t.id)
-                    FROM ao_bank_txn t WHERE t.stmt_id = s.id), '[]') AS txns
-         FROM ao_bank_stmt s WHERE s.bank_code = $1 AND s.txn_date BETWEEN $2 AND $3 AND ($4 = '' OR s.status = $4)
-        ORDER BY s.txn_date, s.id`, [code, from, to, status || '']);
-    return rows.map((r) => ({ ...trimRow(r), id: Number(r.id), amount: n(r.amount), balance: r.balance === null ? null : n(r.balance),
-      txns: (r.txns || []).map((t) => ({ ...t, amount: n(t.amount), summary: String(t.summary || '').trimEnd(), ref_no: String(t.ref_no || '').trimEnd() })) }));
+                    FROM ao_bank_txn t WHERE t.stmt_id = s.id), '[]') AS txns,
+              EXISTS (SELECT 1 FROM ao_bank_stmt x WHERE x.bank_code = s.bank_code AND x.id <> s.id AND x.txn_date = s.txn_date AND x.dc = s.dc
+                        AND x.amount = s.amount AND x.summary = s.summary AND x.ref = s.ref AND (x.status <> '未勾稽' OR x.id < s.id)) AS dup
+         FROM ao_bank_stmt s WHERE s.bank_code = $1 AND s.txn_date BETWEEN $2 AND $3
+        ORDER BY s.txn_date, s.batch_no, s.line_no, s.id`, [code, from, to]);
+    let prev = null;
+    const out = rows.map((r) => {
+      const x = { ...trimRow(r), id: Number(r.id), amount: n(r.amount), balance: r.balance === null ? null : n(r.balance),
+        txns: (r.txns || []).map((t) => ({ ...t, amount: n(t.amount), summary: String(t.summary || '').trimEnd(), ref_no: String(t.ref_no || '').trimEnd() })) };
+      x.dup = Boolean(r.dup) && x.status === '未勾稽';
+      // 逐列：前一列餘額 ± 本列金額 應等於本列餘額（略過可能重複的列）
+      if (!x.dup && x.balance !== null) {
+        x.bal_break = prev !== null && prev + (x.dc === 'D' ? x.amount : -x.amount) !== x.balance;
+        prev = x.balance;
+      }
+      return x;
+    });
+    return status ? out.filter((x) => x.status === status) : out;
+  }
+
+  /** 刪除對帳單列（限未勾稽、忽略）；dupOnly：只刪「可能重複匯入」的列 */
+  async function deleteStmt(code, ids, dupOnly, from, to) {
+    return tx(async (client) => {
+      let list = ids;
+      if (dupOnly) list = (await listStmt(code, from, to, '未勾稽')).filter((x) => x.dup).map((x) => x.id);
+      if (!list.length) throw new DbError(400, dupOnly ? '沒有可能重複匯入的列' : '請選擇要刪除的列');
+      const { rows } = await client.query('SELECT * FROM ao_bank_stmt WHERE id = ANY($1::bigint[]) AND bank_code = $2 FOR UPDATE', [list, code]);
+      if (rows.length !== list.length) throw new DbError(404, '有對帳單資料不存在');
+      for (const s of rows) {
+        if (s.status.trim() === '已勾稽') throw new DbError(409, `${String(s.txn_date).slice(0, 10)} ${n(s.amount)} 已勾稽，請先取消勾稽`);
+        await assertReconOpen(client, code, s.txn_date, '刪除');
+      }
+      await client.query('DELETE FROM ao_bank_stmt WHERE id = ANY($1::bigint[])', [list]);
+      return { deleted: list.length };
+    });
   }
 
   /** 調節表已確認的月份內，對帳單勾稽不可再變動 */
@@ -395,7 +437,10 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
     const opening = a.opening_date ? String(a.opening_date).slice(0, 10) : '1900-01-01';
     // 截至月底：對帳單有、帳上沒有（未勾稽，或勾稽的明細晚於月底）
     const { rows: bankOnly } = await client.query(
-      `SELECT s.id, s.txn_date, s.dc, s.amount, s.summary, s.ref FROM ao_bank_stmt s
+      `SELECT s.id, s.txn_date, s.dc, s.amount, s.summary, s.ref,
+              EXISTS (SELECT 1 FROM ao_bank_stmt x WHERE x.bank_code = s.bank_code AND x.id <> s.id AND x.txn_date = s.txn_date AND x.dc = s.dc
+                        AND x.amount = s.amount AND x.summary = s.summary AND x.ref = s.ref AND x.status = '已勾稽') AS dup
+         FROM ao_bank_stmt s
         WHERE s.bank_code = $1 AND s.txn_date BETWEEN $3 AND $2 AND s.status <> '忽略'
           AND (s.status = '未勾稽' OR EXISTS (SELECT 1 FROM ao_bank_txn t WHERE t.stmt_id = s.id AND t.txn_date > $2))
         ORDER BY s.txn_date, s.id`, [code, end, opening]);
@@ -656,7 +701,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
   return {
     ADJ, SRC_LABEL, DEFAULT_FMT,
     listAccounts, saveAccount, saveFormat, ledger, addAdjust, cancelAdjust,
-    importStmt, listStmt, link, unlink, ignore, autoLink, openTxns, stmtToSusp,
+    importStmt, listStmt, deleteStmt, link, unlink, ignore, autoLink, openTxns, stmtToSusp,
     recon, confirmRecon, cancelRecon, listRecon,
     pending, build, writeback, closeStatus, checkReport,
   };

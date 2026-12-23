@@ -141,6 +141,7 @@
       <button type="button" id="btnStFmt">欄位設定…</button>
       <label>日期相差 <input id="stDays" value="3" inputmode="numeric" style="width:40px;text-align:right"> 天內</label>
       <button type="button" id="btnStAuto">自動勾稽</button>
+      <button type="button" id="btnStDup" class="danger">刪除可能重複的列</button>
     </div>
     <div id="stOut"></div>
 
@@ -148,6 +149,7 @@
     <div class="bar">
       <label>月份 <input id="rcPeriod" maxlength="5" inputmode="numeric" style="width:70px" placeholder="11512"></label>
       <label>對帳單月底餘額 <input id="rcBal" inputmode="numeric" style="width:130px;text-align:right" placeholder="空白＝取對帳單"></label>
+      <small class="hint">月底那天對帳單上的餘額；空白時取月底前最後一列對帳單的餘額</small>
       <button type="button" id="btnRc">計算</button>
       <button type="button" id="btnRcOk" class="primary">確認調節表</button>
     </div>

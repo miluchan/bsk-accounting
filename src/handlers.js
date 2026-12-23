@@ -312,6 +312,10 @@ const handlers = {
           const days = Math.min(Math.max(Number(body.days ?? 3) || 0, 0), 10);
           return ok(await db.bank.autoLink(txt(body.bank_code, 8), f, t, days, user.c));
         }
+        case 'stmtdelete': {
+          const [f, t] = body.dup ? range(body, 366) : [null, null];
+          return ok(await db.bank.deleteStmt(txt(body.bank_code, 8), ids(body.ids), Boolean(body.dup), f, t));
+        }
         case 'stmtlink': return ok(await db.bank.link(Number(body.id), ids(body.txn_ids), user.c));
         case 'stmtunlink': return ok(await db.bank.unlink(Number(body.id)));
         case 'stmtignore': {
