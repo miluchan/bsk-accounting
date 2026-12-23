@@ -15,9 +15,9 @@
  */
 
 const SRC = { 1: '現金／臨櫃', 2: '匯款／虛擬帳號', 3: '信用卡', 4: '電子支付', 5: '通路代收', 6: '支票', 7: '保經整批匯款' };
-const OPEN_SRC = ['1', '2', '3', '7'];                       // 4、5 尚未簽約；6 支票待票據管理上線
+const OPEN_SRC = ['1', '2', '3', '7'];                       // 4、5 尚未簽約；6 支票由票據管理「收票」登錄
 const PAYCOND = { 1: '1', 2: '3', 3: '4', 4: '5', 5: '3', 6: '2', 7: '3' };  // 來源別 → 帳款檔繳費方式 fpay_cond
-const ST = { OPEN: '未沖銷', HOLD: '待人工', PART: '部分沖銷', DONE: '已沖銷', OVER: '溢收待退', REFUNDED: '已退款', VOID: '作廢' };
+const ST = { OPEN: '未沖銷', HOLD: '待人工', PART: '部分沖銷', DONE: '已沖銷', OVER: '溢收待退', REFUNDED: '已退款', VOID: '作廢', BOUNCE: '退票' };
 const VTYPES = {
   SUSPIN: { kind: '收入傳票', label: '立暫收' },
   SMATCH: { kind: '轉帳傳票', label: '暫收沖銷' },
@@ -53,6 +53,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
   }
   const assertActive = (s) => {
     if (s.status.trim() === ST.VOID) throw new DbError(409, `${s.rcv_no.trim()} 已作廢`);
+    if (s.status.trim() === ST.BOUNCE) throw new DbError(409, `${s.rcv_no.trim()} 支票已退票`);
     if (isAuto(s)) throw new DbError(409, `${s.rcv_no.trim()} 是線上繳費入帳時已自動沖銷的資料，不能再處理`);
   };
 
@@ -147,7 +148,8 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
   async function registerIn(client, p, user, source) {
     const day = p.rcv_date || taipeiToday();
     if (day > taipeiToday()) throw new DbError(400, '入帳日不可晚於今天');
-    if (!OPEN_SRC.includes(p.src_type)) {
+    if (p.src_type === '6' && source !== 'acct-note') throw new DbError(400, '支票請到「票據管理」收票登錄');
+    if (!OPEN_SRC.includes(p.src_type) && !(p.src_type === '6' && source === 'acct-note')) {
       throw new DbError(400, `來源別 ${SRC[p.src_type] || p.src_type} 尚未開放（${p.src_type === '6' ? '支票待票據管理上線' : '尚未簽約'}）`);
     }
     await assertOpen(client, day, '立暫收');
@@ -160,8 +162,8 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
     if (p.src_type === '3') {
       await client.query('INSERT INTO ao_susp_card (susp_id, acquirer, auth_code, card_last4) VALUES ($1, $2, $3, $4)',
         [s.id, p.acquirer || '', p.auth_code || '', p.card_last4 || '']);
-    } else {
-      // 錢已進銀行：收款即記銀存
+    } else if (p.src_type !== '6') {
+      // 錢已進銀行：收款即記銀存（支票兌現時才記銀存）
       const { rows: [t] } = await client.query(
         `INSERT INTO ao_bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, suspense_id, src_type)
          VALUES ($1, $2, 'D', $3, $4, $5, $6, $7, 'SUSP') RETURNING id`,
@@ -315,6 +317,14 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
   /** 作廢暫收：沒有沖銷、退款，立暫收傳票未開立（或已作廢／沖正） */
   async function voidSusp(id, reason, user) {
     return tx(async (client) => {
+      const { rows: [x] } = await client.query(`SELECT ${SRC_SQL} AS src FROM ao_prem_suspense s WHERE s.id = $1`, [id]);
+      if (x && x.src === '6') throw new DbError(409, '支票暫收請到「票據管理」作廢收票');
+      return voidSuspIn(client, id, reason, user);
+    });
+  }
+
+  async function voidSuspIn(client, id, reason, user) {
+    {
       const s = await lockSusp(client, id);
       assertActive(s);
       if (n(s.matched_amt) || n(s.refund_amt)) throw new DbError(409, '已有沖銷或退款，請先取消');
@@ -330,7 +340,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       await client.query(`UPDATE ao_prem_suspense SET status = '作廢', bank_txn_id = NULL, voided_at = now(), void_reason = $2 WHERE id = $1`,
         [id, `${String(reason || '').slice(0, 80)}（${user || ''}）`]);
       return { id, status: ST.VOID };
-    });
+    }
   }
 
   // ═════════ 查詢 ═════════
@@ -340,7 +350,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
     // 線上繳費入帳即沖銷：沒有沖銷明細，已沖銷＝全額、餘額 0
     const matched = auto ? n(x.amount) : n(x.matched_amt);
     return { ...x, id: Number(x.id), amount: n(x.amount), matched_amt: matched, refund_amt: n(x.refund_amt),
-      balance: x.status === ST.VOID || auto ? 0 : n(x.amount) - matched - n(x.refund_amt), src_label: SRC[x.src] || '', auto };
+      balance: x.status === ST.VOID || x.status === ST.BOUNCE || auto ? 0 : n(x.amount) - matched - n(x.refund_amt), src_label: SRC[x.src] || '', auto };
   };
 
   async function list({ from, to, status, src, kw }) {
@@ -458,8 +468,10 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
   /** 區間內待開立：立暫收、沖銷、退款、信用卡撥款 */
   async function pending(client, from, to) {
     if (!(await ready(client))) return { suspIn: [], smatch: [], srefund: [], csettle: [] };
+    const notes = (await client.query("SELECT to_regclass('public.ao_note_recv') IS NOT NULL AS ok")).rows[0].ok;
     const { rows: suspIn } = await client.query(
-      `SELECT s.id, s.rcv_no, s.rcv_date, s.payer, s.amount, s.pay_cond, s.bank_code, s.bank_txn_id, ${SRC_SQL} AS src
+      `SELECT s.id, s.rcv_no, s.rcv_date, s.payer, s.amount, s.pay_cond, s.bank_code, s.bank_txn_id, ${SRC_SQL} AS src,
+              ${notes ? "(SELECT n.note_no FROM ao_note_recv n WHERE n.susp_id = s.id AND n.status <> '作廢' LIMIT 1)" : "''"} AS note_no
          FROM ao_prem_suspense s
         WHERE s.status <> '作廢' AND NOT ${AUTO_SQL} AND s.in_voucher IS NULL AND s.rcv_date BETWEEN $1 AND $2 AND ${notSrc('s', 'SUSPIN')}
         ORDER BY s.rcv_date, s.rcv_no`, [from, to]);
@@ -504,11 +516,12 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
       vouchers.push({ vtype, vkind: VTYPES[vtype].kind, vdate, summary, lines: ls, ledgerIds: ids });
     };
     for (const [d, rows] of byDay(p.suspIn, 'rcv_date')) {
-      const bank = rows.filter((r) => r.src !== '3').reduce((t, r) => t + n(r.amount), 0);
+      const bank = rows.filter((r) => r.src !== '3' && r.src !== '6').reduce((t, r) => t + n(r.amount), 0);
       const card = rows.filter((r) => r.src === '3').reduce((t, r) => t + n(r.amount), 0);
       push('SUSPIN', d, `${roc(d)} 立暫收 ${rows.length} 筆`, [
         { account_code: BANK, dr: bank, cr: 0, ipolicy1: '', memo: '暫收保費入帳' },
         { account_code: CARD, dr: card, cr: 0, ipolicy1: '', memo: '信用卡收款（待撥款）' },
+        ...rows.filter((r) => r.src === '6').map((r) => ({ account_code: gl.map.NOTE_R || '1131', dr: n(r.amount), cr: 0, ipolicy1: String(r.note_no || '').trim(), memo: `收票 ${String(r.payer || '').trim()}`.trim() })),
         ...rows.map((r) => ({ account_code: SUSP, dr: 0, cr: n(r.amount), ipolicy1: r.rcv_no.trim(), memo: `暫收保費 ${SRC[r.src] || ''} ${String(r.payer || '').trim()}`.trim() })),
       ], rows.map((r) => r.id));
     }
@@ -547,7 +560,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
          RETURNING s.id, s.rcv_no, s.rcv_date, s.payer, s.amount, s.pay_cond, s.bank_code, s.bank_txn_id, ${SRC_SQL} AS src`, [v.voucher_no, ids]);
       let bankCode = null;
       for (const s of rows) {
-        if (s.src === '3') continue;
+        if (s.src === '3' || s.src === '6') continue;
         if (s.bank_txn_id) {
           await client.query('UPDATE ao_bank_txn SET voucher_no = $1 WHERE id = $2', [v.voucher_no, s.bank_txn_id]);
           continue;
@@ -606,7 +619,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, closedSet, taipeiTo
 
   return {
     SRC, OPEN_SRC, VTYPES, ST,
-    registerIn, register, importRows, autoMatch, manualMatch, cancelMatch, setHold, refund, cancelRefund, voidSusp,
+    registerIn, voidSuspIn, lockSusp, register, importRows, autoMatch, manualMatch, cancelMatch, setHold, refund, cancelRefund, voidSusp,
     list, get, openLedgers, cardPending, cardSettle, cardUnsettle, cardSettles,
     pending, pendingCount, build, writeback, release, closeWarnings,
   };

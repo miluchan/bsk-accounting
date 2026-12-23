@@ -223,6 +223,10 @@ const VTYPES = {
   SREFUND: { kind: '支出傳票', label: '溢收退款' },
   CSETTLE: { kind: '收入傳票', label: '信用卡撥款' },
   BANKADJ: { kind: '轉帳傳票', label: '銀存異動' },
+  NRCLR: { kind: '收入傳票', label: '應收票據兌現' },
+  NRBNC: { kind: '轉帳傳票', label: '退票' },
+  NPCLR: { kind: '支出傳票', label: '應付票據兌現' },
+  NPISSUE: { kind: '轉帳傳票', label: '開票（其他）' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 
@@ -363,6 +367,7 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
   // 理賠付款：借 應付保險賠款（逐案）／貸 銀行存款（彙總）
   for (const [day, rows] of byDay(paymentRows, 'pay_date')) {
     const debits = [];
+    const notes = [];
     const ids = [];
     const txns = [];
     let total = 0;
@@ -371,15 +376,17 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
       if (!(amt > 0)) { skipped.push({ ipolicy1: r.pay_no, vtype: 'PAYMENT', reason: '付款金額為 0' }); continue; }
       debits.push({ account_code: apCode, dr: amt, cr: 0, ipolicy1: String(r.iclose).trim(),
         memo: `付款 ${String(r.pay_no).trim()} ${String(r.payee_name || '').trim()}`.trim() });
-      total += amt;
+      // 開票（票據管理）：貸 應付票據（子帳＝開票單號）；其餘貸 銀行存款
+      if (r.note_no) notes.push({ account_code: gl.map.NOTE_P || '2101', dr: 0, cr: amt, ipolicy1: String(r.note_no).trim(), memo: `開票 ${String(r.check_no || '').trim()} ${String(r.payee_name || '').trim()}`.trim() });
+      else total += amt;
       ids.push(r.id);
       if (r.bank_txn_id) txns.push({ bank_txn_id: r.bank_txn_id });
     }
     if (!ids.length) continue;
     finish({
-      vtype: 'PAYMENT', vkind: VTYPES.PAYMENT.kind, vdate: day,
+      vtype: 'PAYMENT', vkind: total ? VTYPES.PAYMENT.kind : '轉帳傳票', vdate: day,
       summary: `${roc(day)} 理賠付款 ${ids.length} 筆`,
-      lines: [...debits, { account_code: gl.map.BANK, dr: 0, cr: total, ipolicy1: '', memo: '理賠付款' }],
+      lines: [...debits, ...(total ? [{ account_code: gl.map.BANK, dr: 0, cr: total, ipolicy1: '', memo: '理賠付款' }] : []), ...notes],
       ledgerIds: ids, bankTxns: txns,
     });
   }
@@ -449,6 +456,7 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
   // 退保費（退費單 refund_pay，依退費日）：借 應收保費（逐張保單，沖掉批單的貸方餘額）／貸 銀行存款
   for (const [day, rows] of byDay(refundRows, 'pay_date')) {
     const debits = [];
+    const notes = [];
     const ids = [];
     const txns = [];
     let total = 0;
@@ -457,13 +465,14 @@ function buildVouchers(issueRows, receiptRows, gl, claimRows = [], paymentRows =
       if (!(amt > 0)) { skipped.push({ ipolicy1: r.refund_no, vtype: 'REFUND', reason: '退費金額錯誤' }); continue; }
       debits.push({ account_code: gl.map.AR, dr: amt, cr: 0, ipolicy1: String(r.ipolicy1).trim(),
         memo: `退保費 ${String(r.refund_no).trim()} ${String(r.payee_name || '').trim()}`.trim() });
-      total += amt;
+      if (r.note_no) notes.push({ account_code: gl.map.NOTE_P || '2101', dr: 0, cr: amt, ipolicy1: String(r.note_no).trim(), memo: `開票 ${String(r.check_no || '').trim()} ${String(r.payee_name || '').trim()}`.trim() });
+      else total += amt;
       ids.push(r.id);
       if (r.bank_txn_id) txns.push({ bank_txn_id: r.bank_txn_id });
     }
     if (!ids.length) continue;
-    finish({ vtype: 'REFUND', vkind: VTYPES.REFUND.kind, vdate: day, summary: `${roc(day)} 退保費 ${ids.length} 筆`,
-      lines: [...debits, { account_code: gl.map.BANK, dr: 0, cr: total, ipolicy1: '', memo: '退保費' }], ledgerIds: ids, bankTxns: txns });
+    finish({ vtype: 'REFUND', vkind: total ? VTYPES.REFUND.kind : '轉帳傳票', vdate: day, summary: `${roc(day)} 退保費 ${ids.length} 筆`,
+      lines: [...debits, ...(total ? [{ account_code: gl.map.BANK, dr: 0, cr: total, ipolicy1: '', memo: '退保費' }] : []), ...notes], ledgerIds: ids, bankTxns: txns });
   }
 
   // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案 → 理賠付款 → 佣金立帳 → 佣金付款 → 退保費

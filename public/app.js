@@ -59,6 +59,7 @@
     if (b.dataset.tab === 'close') loadPeriods();
     if (b.dataset.tab === 'susp' && !b.dataset.loaded) { b.dataset.loaded = '1'; initSusp(); }
     if (b.dataset.tab === 'bank' && !b.dataset.loaded) { b.dataset.loaded = '1'; initBank(); }
+    if (b.dataset.tab === 'notes' && !b.dataset.loaded) { b.dataset.loaded = '1'; initNotes(); }
     if (b.dataset.tab === 'ri' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiMaster(); }
     if (b.dataset.tab === 'ristmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiStmts(); }
     if (b.dataset.tab === 'manual' && !b.dataset.loaded) { b.dataset.loaded = '1'; initManual(); }
@@ -1750,7 +1751,7 @@
         <td class="n">${s.dc === 'D' ? num(s.amount) : ''}</td><td class="n">${s.dc === 'C' ? num(s.amount) : ''}</td><td class="n">${s.balance === null ? '' : num(s.balance)}</td>
         <td>${tag(s.status)}${s.ignore_reason ? `<br><small>${esc(s.ignore_reason)}</small>` : ''}${s.dup ? '<br><small class="ngv">可能重複匯入</small>' : ''}${s.bal_break ? '<br><small class="warn">餘額不連續</small>' : ''}</td>
         <td>${s.txns.map((t) => `<small class="mono">${esc(t.ref_no || t.id)}</small> <small>${num(t.amount)}</small>`).join('<br>')}</td>
-        <td>${s.status === '未勾稽' ? `<button class="small primary stLink" data-i="${i}">勾稽</button> ${s.dc === 'D' ? `<button class="small stSusp" data-i="${i}">立暫收</button> ` : ''}<button class="small stAdj" data-i="${i}">其他異動</button> <button class="small stIgn" data-i="${i}">忽略</button> <button class="small danger stDel" data-i="${i}">刪除</button>`
+        <td>${s.status === '未勾稽' ? `<button class="small primary stLink" data-i="${i}">勾稽</button> ${s.dc === 'D' ? `<button class="small stSusp" data-i="${i}">立暫收</button> ` : ''}<button class="small stNote" data-i="${i}">票據兌現</button> <button class="small stAdj" data-i="${i}">其他異動</button> <button class="small stIgn" data-i="${i}">忽略</button> <button class="small danger stDel" data-i="${i}">刪除</button>`
           : `<button class="small danger stUn" data-i="${i}">取消</button>${s.status === '忽略' ? ` <button class="small danger stDel" data-i="${i}">刪除</button>` : ''}`}</td></tr>`).join('')}</tbody></table></div>` : empty('查無對帳單資料');
     const nd = bsRows.filter((x) => x.dup).length; const nb = bsRows.filter((x) => x.bal_break).length;
     if (nd || nb) $('stOut').insertAdjacentHTML('afterbegin', `<p class="warn">${nd ? `有 ${nd} 列可能是重複匯入（同日、同金額、同摘要的列已存在）。` : ''}${nb ? `有 ${nb} 列餘額不連續（前一列餘額 ± 本列金額 ≠ 本列餘額），請核對對帳單是否漏列或餘額欄有誤。` : ''}</p>`);
@@ -1799,6 +1800,22 @@
     if (!t.dataset.i) return;
     const s = bsRows[Number(t.dataset.i)];
     if (t.classList.contains('stAdj')) return openAdj(s);
+    if (t.classList.contains('stNote')) {
+      return busy(t, async () => {
+        const c = await get('notecand', { stmt_id: s.id });
+        modal(`票據兌現　${rocShow(s.txn_date)}　${s.dc === 'D' ? '存入' : '提出'} ${num(s.amount)}`, c.rows.length ? `<p class="hint">${c.kind === 'R' ? '同金額、未兌現的應收票據' : '這個帳戶同金額、未兌現的應付票據'}；選一張登錄兌現（兌現日＝對帳單日），並與這列勾稽。</p>
+          <div class="wrap"><table class="t"><thead><tr><th></th><th>單號</th><th>票號</th><th>${c.kind === 'R' ? '發票人' : '受款人'}</th><th>${c.kind === 'R' ? '到期日' : '開票日'}</th><th class="n">金額</th></tr></thead><tbody>
+          ${c.rows.map((x, j) => `<tr><td class="c"><input type="radio" name="ncPick" value="${j}"${j ? '' : ' checked'}></td><td class="mono">${esc(x.note_no)}</td><td class="mono">${esc(x.check_no)}</td>
+            <td>${esc(c.kind === 'R' ? x.drawer : x.payee)}</td><td>${rocShow(c.kind === 'R' ? x.due_date : x.issue_date)}</td><td class="n money">${num(x.amount)}</td></tr>`).join('')}</tbody></table></div>
+          <div class="form-actions"><button type="button" id="ncGo" class="primary">兌現並勾稽</button></div>` : empty('沒有同金額、未兌現的票據'), true);
+        if (!c.rows.length) return;
+        $('ncGo').onclick = (ev) => busy(ev.target, async () => {
+          const x = c.rows[Number(document.querySelector('input[name=ncPick]:checked').value)];
+          await post({ op: 'noteclear', kind: c.kind, id: x.id, clear_date: roc(s.txn_date), stmt_id: s.id });
+          $('modal').classList.add('hidden'); toast(`${x.check_no} 已兌現並勾稽`); await loadBank();
+        });
+      });
+    }
     if (t.classList.contains('stDel')) {
       if (!confirm(`刪除這列對帳單？\n${rocShow(s.txn_date)} ${s.summary} ${num(s.amount)}`)) return;
       return busy(t, async () => { await post({ op: 'stmtdelete', bank_code: bkCode(), ids: [s.id] }); toast('已刪除'); await loadStmt(); });
@@ -1942,6 +1959,153 @@
     if (!bkCkData) return toast('請先產生報表', true);
     printHtml('銀行存款月結核對報表', bkCkHtml(bkCkData));
   };
+
+  // ═════════ 票據管理 ═════════
+  let nrRows = []; let npRows = []; let nbAccts = [];
+  const NSRC = { PAYMENT: '理賠付款', REFUND: '退保費', MANUAL: '其他開票' };
+  function initNotes() {
+    $('nrDate').value = roc(today); $('nrFrom').value = roc(ago(365)); $('nrTo').value = roc(today);
+    $('npFrom').value = roc(ago(365)); $('npTo').value = roc(today);
+    get('bankaccts').then((a) => { nbAccts = a.filter((x) => x.active); }).catch(() => {});
+    Promise.all([loadNr(), loadNp(), loadCb()]).catch((e) => toast(e.message, true));
+  }
+  const bankOpts = (sel) => nbAccts.map((a) => `<option value="${esc(a.bank_code)}"${a.bank_code === sel || (!sel && a.is_default) ? ' selected' : ''}>${esc(a.bank_code)} ${esc(a.bank_name)}</option>`).join('');
+  /** 小表單對話框：fields [{ id, label, value, type:'date'|'bank'|'text' }] */
+  function askForm(title, fields, onOk, note = '') {
+    modal(title, `<div class="form">${fields.map((f) => `<label class="r" for="af_${f.id}">${f.label}</label>${f.type === 'bank'
+      ? `<select id="af_${f.id}">${bankOpts(f.value)}</select>`
+      : `<input id="af_${f.id}"${f.type === 'date' ? ' class="d7" maxlength="7" inputmode="numeric"' : ''} value="${esc(f.value ?? '')}">`}`).join('')}</div>
+      ${note ? `<p class="hint">${note}</p>` : ''}<div class="form-actions"><button type="button" id="afOk" class="primary">確定</button></div>`);
+    $('afOk').onclick = (ev) => busy(ev.target, async () => {
+      const v = Object.fromEntries(fields.map((f) => [f.id, $(`af_${f.id}`).value]));
+      await onOk(v); $('modal').classList.add('hidden');
+    });
+  }
+
+  $('btnNr').onclick = (e) => busy(e.target, async () => {
+    const d = await post({ op: 'noterecv', recv_date: $('nrDate').value, check_no: $('nrNo').value, payer_bank: $('nrBank').value, drawer: $('nrDrawer').value,
+      amount: $('nrAmt').value.replace(/,/g, ''), due_date: $('nrDue').value, payer: $('nrPayer').value, match_key: $('nrKey').value, memo: $('nrMemo').value });
+    toast(`已收票 ${d.note_no}，暫收 ${d.rcv_no}；${d.matched ? `已自動沖銷 ${(d.policies || []).join('、')}` : `列待人工：${d.note || ''}`}`, !d.matched);
+    ['nrNo', 'nrBank', 'nrDrawer', 'nrAmt', 'nrDue', 'nrPayer', 'nrKey', 'nrMemo'].forEach((k) => { $(k).value = ''; });
+    await loadNr();
+  });
+  async function loadNr() {
+    nrRows = await get('noterecvlist', { from: $('nrFrom').value, to: $('nrTo').value, status: $('nrStatus').value, kw: $('nrKw').value.trim() });
+    const open = nrRows.filter((r) => ['收票', '託收中'].includes(r.status));
+    $('nrOut').innerHTML = nrRows.length ? `<p class="hint">未兌現 ${open.length} 張、${num(open.reduce((t, r) => t + r.amount, 0))} 元${open.some((r) => r.due_date < today) ? `；<span class="warn">已到期未兌現 ${open.filter((r) => r.due_date < today).length} 張</span>` : ''}</p>
+      <div class="wrap"><table class="t"><thead><tr><th>收票單號</th><th>票號</th><th>付款行</th><th>發票人／繳款人</th><th class="n">金額</th><th>收票日</th><th>到期日</th><th>暫收</th><th>狀態</th><th>託收／兌現</th><th>傳票</th><th></th></tr></thead><tbody>
+      ${nrRows.map((r, i) => `<tr${r.status === '作廢' ? ' class="muted"' : ''}><td class="mono">${esc(r.note_no)}</td><td class="mono">${esc(r.check_no)}</td><td>${esc(r.payer_bank)}</td>
+        <td>${esc(r.drawer)}${r.payer && r.payer !== r.drawer ? `<br><small>${esc(r.payer)}</small>` : ''}</td><td class="n money">${num(r.amount)}</td><td>${rocShow(r.recv_date)}</td>
+        <td${['收票', '託收中'].includes(r.status) && r.due_date < today ? ' class="warn"' : ''}>${rocShow(r.due_date)}</td>
+        <td class="mono">${esc(r.rcv_no)}<br><small>${esc(r.susp_status)}${r.matched_amt ? ` 已沖 ${num(r.matched_amt)}` : ''}</small></td>
+        <td>${tag(r.status)}${r.bounce_reason ? `<br><small>${esc(r.bounce_reason)}</small>` : ''}</td>
+        <td>${r.deposit_bank ? `${esc(r.deposit_bank)} ${r.deposit_date ? rocShow(r.deposit_date) : ''}` : ''}${r.clear_date ? `<br><small>兌現 ${rocShow(r.clear_date)}</small>` : ''}${r.bounce_date ? `<br><small>退票 ${rocShow(r.bounce_date)}</small>` : ''}</td>
+        <td class="mono">${[r.in_voucher, r.clear_voucher, r.bounce_voucher].filter(Boolean).map((v) => `<a href="#" class="nV" data-no="${esc(v)}">${esc(v)}</a>`).join('<br>')}</td>
+        <td>${r.status === '收票' ? `<button class="small nrDep" data-i="${i}">託收</button> ` : ''}${['收票', '託收中'].includes(r.status) ? `<button class="small primary nrClr" data-i="${i}">兌現</button> <button class="small danger nrBnc" data-i="${i}">退票</button>` : ''}
+          ${['收票', '託收中'].includes(r.status) && !r.in_voucher && !r.matched_amt ? ` <button class="small danger nrVoid" data-i="${i}">作廢</button>` : ''}
+          ${r.status === '已兌現' && !r.clear_voucher ? `<button class="small danger nrUnclr" data-i="${i}">取消兌現</button>` : ''}
+          ${r.status === '退票' && !r.bounce_voucher ? `<button class="small danger nrUnbnc" data-i="${i}">取消退票</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>` : empty('查無應收票據');
+  }
+  $('btnNrQ').onclick = (e) => busy(e.target, loadNr);
+  $('nrStatus').onchange = () => loadNr().catch((e) => toast(e.message, true));
+  $('nrOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.classList.contains('nV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (!t.dataset.i) return;
+    const r = nrRows[Number(t.dataset.i)];
+    const done = async (msg) => { toast(msg); await loadNr(); };
+    if (t.classList.contains('nrDep')) askForm(`託收　${r.check_no}`, [{ id: 'bank', label: '存入帳戶', type: 'bank' }, { id: 'day', label: '託收日', type: 'date', value: roc(today) }],
+      async (v) => { await post({ op: 'notedeposit', id: r.id, bank_code: v.bank, deposit_date: v.day }); await done('已登錄託收'); });
+    if (t.classList.contains('nrClr')) askForm(`兌現　${r.check_no}　${num(r.amount)}`, [{ id: 'day', label: '兌現日', type: 'date', value: roc(today) }],
+      async (v) => { await post({ op: 'noteclear', kind: 'R', id: r.id, clear_date: v.day }); await done('已兌現，銀存已記存入'); },
+      `存入帳戶：${esc(r.deposit_bank || '預設收費帳戶')}。也可在「銀存管理」對帳單的存入列按「票據兌現」，同時勾稽。`);
+    if (t.classList.contains('nrBnc')) askForm(`退票　${r.check_no}　${num(r.amount)}`, [{ id: 'day', label: '退票日', type: 'date', value: roc(today) }, { id: 'reason', label: '退票原因', value: '' }],
+      async (v) => { const d = await post({ op: 'notebounce', id: r.id, bounce_date: v.day, reason: v.reason }); await done(d.voucher ? '已退票，請到「傳票開立」開立退票傳票' : '已退票，暫收一併作廢'); },
+      r.matched_amt ? '<span class="warn">這張支票已沖銷保費，請先到「暫收管理」取消沖銷（帳款回到未收）再退票。</span>' : '立暫收傳票已開立者，退票會產生退票傳票（借 暫收保費／貸 應收票據）；未開立者暫收直接作廢。');
+    const simple = (cls, op, confirmMsg, msg, needReason) => {
+      if (!t.classList.contains(cls)) return;
+      const reason = needReason ? prompt(confirmMsg) : (confirm(confirmMsg) ? 'ok' : null);
+      if (!reason || !reason.trim()) return;
+      busy(t, async () => { await post({ op, id: r.id, kind: 'R', reason }); await done(msg); });
+    };
+    simple('nrVoid', 'noterecvvoid', `作廢收票 ${r.check_no}（暫收一併作廢）。請輸入原因：`, '已作廢', true);
+    simple('nrUnclr', 'noteunclear', `取消兌現 ${r.check_no}？銀存存入會刪除。`, '已取消兌現');
+    simple('nrUnbnc', 'noteunbounce', `取消退票 ${r.check_no}？`, '已取消退票');
+  });
+
+  async function loadNp() {
+    npRows = await get('notepay', { from: $('npFrom').value, to: $('npTo').value, status: $('npStatus').value, kw: $('npKw').value.trim() });
+    const open = npRows.filter((r) => ['已開票', '已寄出'].includes(r.status));
+    $('npOut').innerHTML = npRows.length ? `<p class="hint">未兌現 ${open.length} 張、${num(open.reduce((t, r) => t + r.amount, 0))} 元</p>
+      <div class="wrap"><table class="t"><thead><tr><th>開票單號</th><th>票號</th><th>帳戶</th><th>受款人</th><th class="n">金額</th><th>開票日</th><th>到期日</th><th>來源</th><th>狀態</th><th>寄出／兌現</th><th>傳票</th><th></th></tr></thead><tbody>
+      ${npRows.map((r, i) => `<tr${r.status === '作廢' ? ' class="muted"' : ''}><td class="mono">${esc(r.note_no)}</td><td class="mono">${esc(r.check_no)}</td><td>${esc(r.bank_code)}</td><td>${esc(r.payee)}</td>
+        <td class="n money">${num(r.amount)}</td><td>${rocShow(r.issue_date)}</td><td>${rocShow(r.due_date)}</td>
+        <td>${esc(NSRC[r.src_type] || r.src_type)}${r.src_no ? `<br><small class="mono">${esc(r.src_no)}</small>` : ''}${r.contra_code ? `<br><small>借 ${esc(r.contra_code)}</small>` : ''}</td>
+        <td>${tag(r.status)}${r.void_reason ? `<br><small>${esc(r.void_reason)}</small>` : ''}</td>
+        <td>${r.mail_date ? `寄出 ${rocShow(r.mail_date)}${r.mail_note ? ` <small>${esc(r.mail_note)}</small>` : ''}` : ''}${r.clear_date ? `<br>兌現 ${rocShow(r.clear_date)}` : ''}</td>
+        <td class="mono">${[r.issue_voucher, r.clear_voucher].filter(Boolean).map((v) => `<a href="#" class="nV" data-no="${esc(v)}">${esc(v)}</a>`).join('<br>')}${!r.issue_voucher && r.status !== '作廢' ? '<small>開票傳票待開立</small>' : ''}</td>
+        <td>${r.status === '已開票' ? `<button class="small npMail" data-i="${i}">寄出</button> ` : ''}${['已開票', '已寄出'].includes(r.status) ? `<button class="small primary npClr" data-i="${i}">兌現</button>` : ''}
+          ${r.src_type === 'MANUAL' && ['已開票', '已寄出'].includes(r.status) && !r.issue_voucher ? ` <button class="small danger npVoid" data-i="${i}">作廢</button>` : ''}
+          ${r.status === '已兌現' && !r.clear_voucher ? `<button class="small danger npUnclr" data-i="${i}">取消兌現</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div><p class="hint">理賠付款、退保費開的支票要作廢重開，請到該作業「取消付款／取消退費」（支票會一併作廢）後重新付款。</p>` : empty('查無應付票據');
+  }
+  $('btnNpQ').onclick = (e) => busy(e.target, loadNp);
+  $('npStatus').onchange = () => loadNp().catch((e) => toast(e.message, true));
+  $('npOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.classList.contains('nV')) { e.preventDefault(); return openVoucher(t.dataset.no); }
+    if (!t.dataset.i) return;
+    const r = npRows[Number(t.dataset.i)];
+    const done = async (msg) => { toast(msg); await Promise.all([loadNp(), loadCb()]); };
+    if (t.classList.contains('npMail')) askForm(`寄出　${r.check_no}`, [{ id: 'day', label: '寄出日', type: 'date', value: roc(today) }, { id: 'note', label: '寄送方式', value: '掛號' }],
+      async (v) => { await post({ op: 'notemail', id: r.id, mail_date: v.day, note: v.note }); await done('已登錄寄出'); });
+    if (t.classList.contains('npClr')) askForm(`兌現　${r.check_no}　${num(r.amount)}`, [{ id: 'day', label: '兌現日', type: 'date', value: roc(today) }],
+      async (v) => { await post({ op: 'noteclear', kind: 'P', id: r.id, clear_date: v.day }); await done('已兌現，銀存已記提出'); },
+      '通常在「銀存管理」對帳單的提出列按「票據兌現」，同時勾稽。');
+    if (t.classList.contains('npVoid')) {
+      const reason = prompt(`作廢支票 ${r.check_no}。請輸入原因：`);
+      if (reason && reason.trim()) busy(t, async () => { await post({ op: 'notecancel', id: r.id, reason }); await done('已作廢'); });
+    }
+    if (t.classList.contains('npUnclr') && confirm(`取消兌現 ${r.check_no}？銀存提出會刪除。`)) busy(t, async () => { await post({ op: 'noteunclear', kind: 'P', id: r.id }); await done('已取消兌現'); });
+  });
+  $('btnNpNew').onclick = async () => {
+    const bank = (nbAccts.find((a) => a.purpose === '付款') || nbAccts.find((a) => a.is_default) || {}).bank_code;
+    const nx = bank ? await get('nextcheck', { bank_code: bank }).catch(() => ({})) : {};
+    modal('其他開票', `<div class="form">
+        <label class="r" for="nmBank">付款帳戶</label><select id="nmBank">${bankOpts(bank)}</select>
+        <label class="r" for="nmNo">票號</label><input id="nmNo" maxlength="16" value="${esc(nx.check_no || '')}">
+        <label class="r" for="nmPayee">受款人</label><input id="nmPayee" maxlength="60">
+        <label class="r" for="nmAmt">金額</label><input id="nmAmt" inputmode="numeric">
+        <label class="r" for="nmDate">開票日</label><input id="nmDate" class="d7" maxlength="7" inputmode="numeric" value="${roc(today)}">
+        <label class="r" for="nmDue">到期日</label><input id="nmDue" class="d7" maxlength="7" inputmode="numeric" placeholder="空白＝開票日">
+        <label class="r" for="nmCode">對方科目（借）</label><input id="nmCode" maxlength="10" placeholder="例 2111 應付費用、6xxx 費用">
+        <label class="r" for="nmMemo">摘要</label><input id="nmMemo" maxlength="100"></div>
+      <p class="hint">傳票：借 對方科目／貸 應付票據 2101（「傳票開立」一併開立）。理賠、退保費請在各作業選「開票」，不要在這裡開。</p>
+      <div class="form-actions"><button type="button" id="nmGo" class="primary">開票</button></div>`);
+    $('nmBank').onchange = async () => { const r = await get('nextcheck', { bank_code: $('nmBank').value }).catch(() => ({})); $('nmNo').value = r.check_no || ''; };
+    $('nmGo').onclick = (ev) => busy(ev.target, async () => {
+      const d = await post({ op: 'noteissue', bank_code: $('nmBank').value, check_no: $('nmNo').value, payee: $('nmPayee').value, amount: $('nmAmt').value.replace(/,/g, ''),
+        issue_date: $('nmDate').value, due_date: $('nmDue').value, contra_code: $('nmCode').value, memo: $('nmMemo').value });
+      $('modal').classList.add('hidden'); toast(`已開票 ${d.note_no}（${d.check_no}）`); await Promise.all([loadNp(), loadCb()]);
+    });
+  };
+
+  async function loadCb() {
+    const rows = await get('checkbooks');
+    $('cbOut').innerHTML = rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>帳戶</th><th>起號</th><th>迄號</th><th class="n">張數</th><th class="n">已用／作廢</th><th class="n">剩餘</th><th>領用日</th><th>狀態</th><th></th></tr></thead><tbody>
+      ${rows.map((b) => `<tr${b.active ? '' : ' class="muted"'}><td>${esc(b.bank_code)}</td><td class="mono">${esc(b.first)}</td><td class="mono">${esc(b.last)}</td><td class="n">${b.total}</td><td class="n">${b.used}</td>
+        <td class="n${b.left < 10 ? ' warn' : ''}">${b.left}</td><td>${b.received_date ? rocShow(b.received_date) : ''}</td><td>${b.active ? '使用中' : '停用'}</td>
+        <td><button class="small cbAct" data-id="${b.id}" data-a="${b.active ? '0' : '1'}">${b.active ? '停用' : '啟用'}</button></td></tr>`).join('')}</tbody></table></div>`
+      : empty('尚未登錄支票簿（沒有支票簿時，票號只檢查格式與重複）');
+    $('cbOut').querySelectorAll('.cbAct').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await post({ op: 'checkbookactive', id: Number(b.dataset.id), active: b.dataset.a === '1' }); await loadCb(); })));
+  }
+  $('btnCbNew').onclick = () => askForm('新增支票簿', [{ id: 'bank', label: '帳戶', type: 'bank' }, { id: 'first', label: '起號', value: '' }, { id: 'last', label: '迄號', value: '' },
+    { id: 'day', label: '領用日', type: 'date', value: roc(today) }, { id: 'note', label: '備註', value: '' }],
+  async (v) => { await post({ op: 'checkbook', bank_code: v.bank, first: v.first, last: v.last, received_date: v.day, note: v.note }); toast('已新增支票簿'); await loadCb(); },
+  '票號格式：0～4 個英文字母＋固定位數數字，例如 AB0000001～AB0000050。');
+  $('btnCbVoid').onclick = () => askForm('作廢空白支票', [{ id: 'bank', label: '帳戶', type: 'bank' }, { id: 'no', label: '票號', value: '' }, { id: 'reason', label: '原因', value: '填錯撕毀' }],
+    async (v) => { await post({ op: 'checkvoid', bank_code: v.bank, check_no: v.no, reason: v.reason }); toast('已登錄作廢'); await loadCb(); });
 
   // ═════════ 登入（由產險系統選單帶 ?sso= 進入） ═════════
   async function boot() {

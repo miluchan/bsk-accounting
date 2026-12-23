@@ -153,3 +153,11 @@ table.recon tr.item td { color: #555; font-size: 13px; padding-left: 28px; }
 .ck table.t td.lbl { width: 46%; }
 .ck .formula { background: #f6f3f1; border-radius: 4px; padding: 8px 12px; margin: 6px 0; font-size: 13.5px; }
 .ngv { color: var(--bad); font-weight: 600; }
+
+/* 票據管理 */
+.tag.收票 { background: #fff3cd; color: #7a5b00; }
+.tag.託收中 { background: #e3e7f7; color: #34408a; }
+.tag.已兌現 { background: #dcefdc; color: var(--ok); }
+.tag.退票 { background: #fde2df; color: var(--bad); }
+.tag.已開票 { background: #fff3cd; color: #7a5b00; }
+.tag.已寄出 { background: #e3e7f7; color: #34408a; }

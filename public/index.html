@@ -20,6 +20,7 @@
   <button role="tab" data-tab="vouchers">傳票管理</button>
   <button role="tab" data-tab="susp">暫收管理</button>
   <button role="tab" data-tab="bank">銀存管理</button>
+  <button role="tab" data-tab="notes">票據管理</button>
   <button role="tab" data-tab="pay">理賠付款</button>
   <button role="tab" data-tab="refund">退保費</button>
   <button role="tab" data-tab="comm">佣金</button>
@@ -163,6 +164,46 @@
       <button type="button" id="btnCkPrint">列印</button>
     </div>
     <div id="ckOut"></div>
+  </section>
+
+  <!-- 票據管理 -->
+  <section id="tab-notes" class="panel hidden">
+    <h3 class="sec">應收票據 <small class="hint">客戶以支票繳保費：收票時同時立暫收（借 應收票據／貸 暫收保費），有比對鍵自動沖銷；兌現時才記銀存</small></h3>
+    <div class="bar wrapbar">
+      <label>收票日 <input id="nrDate" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>票號 <input id="nrNo" maxlength="20" style="width:110px"></label>
+      <label>付款行 <input id="nrBank" maxlength="30" style="width:120px" placeholder="銀行 分行"></label>
+      <label>發票人 <input id="nrDrawer" maxlength="60" style="width:130px"></label>
+      <label>金額 <input id="nrAmt" inputmode="numeric" style="width:100px;text-align:right"></label>
+      <label>到期日 <input id="nrDue" class="d7" maxlength="7" inputmode="numeric" placeholder="空白＝收票日"></label>
+      <label>繳款人 <input id="nrPayer" maxlength="120" style="width:120px" placeholder="空白＝發票人"></label>
+      <label>比對鍵 <input id="nrKey" maxlength="40" style="width:180px" placeholder="繳費單號／保單號碼"></label>
+      <label>備註 <input id="nrMemo" maxlength="100" style="width:130px"></label>
+      <button type="button" id="btnNr" class="primary">收票</button>
+    </div>
+    <div class="bar" style="margin-top:8px">
+      <label>收票日 <input id="nrFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="nrTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>狀態 <select id="nrStatus"><option value="未兌現">未兌現</option><option value="">全部</option><option>收票</option><option>託收中</option><option>已兌現</option><option>退票</option><option>作廢</option></select></label>
+      <label>關鍵字 <input id="nrKw" style="width:150px" placeholder="票號／發票人／單號"></label>
+      <button type="button" id="btnNrQ">查詢</button>
+    </div>
+    <div id="nrOut"></div>
+
+    <h3 class="sec">應付票據 <small class="hint">理賠付款、退保費選「開票」會自動列入（貸 應付票據）；其他開票（廠商等）在這裡登錄；兌現時才記銀存</small></h3>
+    <div class="bar">
+      <label>開票日 <input id="npFrom" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>至 <input id="npTo" class="d7" maxlength="7" inputmode="numeric"></label>
+      <label>狀態 <select id="npStatus"><option value="未兌現">未兌現</option><option value="">全部</option><option>已開票</option><option>已寄出</option><option>已兌現</option><option>作廢</option></select></label>
+      <label>關鍵字 <input id="npKw" style="width:150px" placeholder="票號／受款人／單號"></label>
+      <button type="button" id="btnNpQ">查詢</button>
+      <button type="button" id="btnNpNew" class="primary">其他開票…</button>
+    </div>
+    <div id="npOut"></div>
+
+    <h3 class="sec">支票簿 <small class="hint">登錄後，開票的票號需在支票簿內、不可重複；填錯撕毀的空白支票請登錄作廢</small></h3>
+    <div class="bar"><button type="button" id="btnCbNew">新增支票簿…</button><button type="button" id="btnCbVoid">作廢空白支票…</button></div>
+    <div id="cbOut"></div>
   </section>
 
   <!-- 理賠付款 -->

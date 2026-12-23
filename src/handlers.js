@@ -281,6 +281,61 @@ const handlers = {
           if (body.pay_date && !f.pay_date) throw new HttpError(400, '退費日格式錯誤（民國 7 碼）');
           return ok(await db.createRefund(f, user.c));
         }
+        // ── 票據管理 ──
+        case 'checkbook': {
+          if (!txt(body.bank_code, 8)) throw new HttpError(400, '請選擇帳戶');
+          return ok(await db.notes.addBook({ bank_code: txt(body.bank_code, 8), first: txt(body.first, 16), last: txt(body.last, 16),
+            received_date: body.received_date ? isoDate(body.received_date) : null, note: txt(body.note, 100) }, user.c));
+        }
+        case 'checkbookactive': return ok(await db.notes.setBookActive(Number(body.id), Boolean(body.active)));
+        case 'checkvoid': {
+          if (!txt(body.reason, 100)) throw new HttpError(400, '請輸入作廢原因');
+          return ok(await db.notes.voidBlank({ bank_code: txt(body.bank_code, 8), check_no: txt(body.check_no, 16), reason: txt(body.reason, 100) }, user.c));
+        }
+        case 'noteissue': {
+          const f = { bank_code: txt(body.bank_code, 8), check_no: txt(body.check_no, 16), payee: txt(body.payee, 60), amount: Number(String(body.amount ?? '').replace(/,/g, '')),
+            issue_date: body.issue_date ? isoDate(body.issue_date) : null, due_date: body.due_date ? isoDate(body.due_date) : null,
+            contra_code: txt(body.contra_code, 10), memo: txt(body.memo, 100) };
+          if ((body.issue_date && !f.issue_date) || (body.due_date && !f.due_date)) throw new HttpError(400, '日期格式錯誤（民國 7 碼）');
+          if (!Number.isInteger(f.amount) || f.amount <= 0) throw new HttpError(400, '金額需為正整數');
+          if (!f.payee) throw new HttpError(400, '請輸入受款人');
+          if (!f.contra_code) throw new HttpError(400, '請輸入對方科目（借方）');
+          return ok(await db.notes.issueManual(f, user.c));
+        }
+        case 'notecancel': {
+          if (!txt(body.reason, 80)) throw new HttpError(400, '請輸入作廢原因');
+          return ok(await db.notes.cancelManual(Number(body.id), txt(body.reason, 80), user.c));
+        }
+        case 'notemail': return ok(await db.notes.mail(Number(body.id), body.mail_date ? isoDate(body.mail_date) : null, txt(body.note, 100)));
+        case 'noteclear': case 'noteunclear': {
+          const id = Number(body.id); const kind = body.kind === 'R' ? 'R' : 'P';
+          if (body.op === 'noteunclear') return ok(kind === 'R' ? await db.notes.unclearRecv(id) : await db.notes.unclearPay(id));
+          const day = body.clear_date ? isoDate(body.clear_date) : null;
+          if (body.clear_date && !day) throw new HttpError(400, '兌現日格式錯誤（民國 7 碼）');
+          const sid = body.stmt_id ? Number(body.stmt_id) : null;
+          return ok(kind === 'R' ? await db.notes.clearRecv(id, day, sid, user.c) : await db.notes.clearPay(id, day, sid, user.c));
+        }
+        case 'noterecv': {
+          const f = { recv_date: body.recv_date ? isoDate(body.recv_date) : null, due_date: body.due_date ? isoDate(body.due_date) : null,
+            check_no: txt(body.check_no, 20).toUpperCase(), payer_bank: txt(body.payer_bank, 30), drawer: txt(body.drawer, 60),
+            amount: Number(String(body.amount ?? '').replace(/,/g, '')), payer: txt(body.payer, 120), match_key: txt(body.match_key, 40), memo: txt(body.memo, 100) };
+          if ((body.recv_date && !f.recv_date) || (body.due_date && !f.due_date)) throw new HttpError(400, '日期格式錯誤（民國 7 碼）');
+          if (!f.check_no) throw new HttpError(400, '請輸入票號');
+          if (!f.payer_bank) throw new HttpError(400, '請輸入付款行');
+          if (!f.drawer) throw new HttpError(400, '請輸入發票人');
+          if (!Number.isInteger(f.amount) || f.amount <= 0) throw new HttpError(400, '金額需為正整數');
+          return ok(await db.notes.receive(f, user.c));
+        }
+        case 'notedeposit': return ok(await db.notes.deposit(Number(body.id), txt(body.bank_code, 8), body.deposit_date ? isoDate(body.deposit_date) : null));
+        case 'notebounce': {
+          if (!txt(body.reason, 80)) throw new HttpError(400, '請輸入退票原因');
+          return ok(await db.notes.bounce(Number(body.id), body.bounce_date ? isoDate(body.bounce_date) : null, txt(body.reason, 80), user.c));
+        }
+        case 'noteunbounce': return ok(await db.notes.unbounce(Number(body.id)));
+        case 'noterecvvoid': {
+          if (!txt(body.reason, 80)) throw new HttpError(400, '請輸入作廢原因');
+          return ok(await db.notes.voidRecv(Number(body.id), txt(body.reason, 80), user.c));
+        }
         // ── 銀存管理 ──
         case 'bankacct': {
           const a = {
@@ -480,6 +535,14 @@ const handlers = {
         }
         return ok(await db.listLedger({ kw: String(query.kw || '').trim(), frcvpay: query.frcvpay || '', ftype: query.ftype || '' }));
       }
+      case 'checkbooks': return ok(await db.notes.listBooks());
+      case 'nextcheck': return ok(await db.notes.nextCheck(txt(query.bank_code, 8)));
+      case 'notepay': case 'noterecvlist': {
+        const [f, t] = range(query, 732);
+        const a = { from: f, to: t, status: txt(query.status, 4), kw: txt(query.kw, 40) };
+        return ok(query.op === 'notepay' ? await db.notes.listPay(a) : await db.notes.listRecv(a));
+      }
+      case 'notecand': return ok(await db.notes.candidates(Number(query.stmt_id)));
       case 'bankaccts': return ok(await db.bank.listAccounts());
       case 'bankledger': { const [f, t] = range(query, 366); return ok(await db.bank.ledger(txt(query.bank_code, 8), f, t)); }
       case 'stmtlist': {

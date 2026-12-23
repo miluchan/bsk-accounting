@@ -654,4 +654,90 @@ CREATE TABLE IF NOT EXISTS ao_bank_recon (
   confirmed_at TIMESTAMPTZ   NOT NULL DEFAULT now(),
   UNIQUE (bank_code, period)
 );
+
+-- ═════════ 第五階段：票據管理（v1.13）═════════
+-- 支票簿（票號＝英文字頭＋固定位數數字）
+CREATE TABLE IF NOT EXISTS ao_check_book (
+  id            BIGSERIAL    PRIMARY KEY,
+  bank_code     VARCHAR(8)   NOT NULL,
+  prefix        VARCHAR(4)   NOT NULL DEFAULT '',
+  digits        INTEGER      NOT NULL,
+  start_no      BIGINT       NOT NULL,
+  end_no        BIGINT       NOT NULL,
+  received_date DATE,
+  active        BOOLEAN      NOT NULL DEFAULT true,
+  note          VARCHAR(100) NOT NULL DEFAULT '',
+  created_by    VARCHAR(10)  NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+-- 作廢的空白支票
+CREATE TABLE IF NOT EXISTS ao_check_void (
+  bank_code  VARCHAR(8)   NOT NULL,
+  check_no   VARCHAR(16)  NOT NULL,
+  reason     VARCHAR(100) NOT NULL DEFAULT '',
+  voided_by  VARCHAR(10)  NOT NULL DEFAULT '',
+  voided_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  PRIMARY KEY (bank_code, check_no)
+);
+-- 應付票據：理賠付款、退保費選開票（src_type PAYMENT／REFUND），或其他開票（MANUAL）
+CREATE TABLE IF NOT EXISTS ao_note_pay (
+  id            BIGSERIAL     PRIMARY KEY,
+  note_no       VARCHAR(14)   NOT NULL UNIQUE,           -- NP + 民國年月日 + 4 碼
+  check_no      VARCHAR(16)   NOT NULL,
+  bank_code     VARCHAR(8)    NOT NULL,                  -- 付款帳戶
+  payee         VARCHAR(60)   NOT NULL DEFAULT '',
+  amount        NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+  issue_date    DATE          NOT NULL,
+  due_date      DATE          NOT NULL,
+  src_type      VARCHAR(8)    NOT NULL,                  -- PAYMENT / REFUND / MANUAL
+  src_id        BIGINT,
+  src_no        VARCHAR(16)   NOT NULL DEFAULT '',
+  contra_code   VARCHAR(10)   NOT NULL DEFAULT '',       -- 其他開票的借方科目
+  memo          VARCHAR(100)  NOT NULL DEFAULT '',
+  status        VARCHAR(4)    NOT NULL DEFAULT '已開票', -- 已開票 / 已寄出 / 已兌現 / 作廢
+  mail_date     DATE,
+  mail_note     VARCHAR(100)  NOT NULL DEFAULT '',
+  clear_date    DATE,
+  bank_txn_id   BIGINT,
+  issue_voucher VARCHAR(16),
+  clear_voucher VARCHAR(16),
+  created_by    VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ   NOT NULL DEFAULT now(),
+  voided_at     TIMESTAMPTZ,
+  void_reason   VARCHAR(100)  NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ao_note_pay_ux1 ON ao_note_pay (bank_code, check_no);
+CREATE INDEX IF NOT EXISTS ao_note_pay_x1 ON ao_note_pay (src_type, src_id);
+-- 應收票據：收票同時立暫收（來源別 6）
+CREATE TABLE IF NOT EXISTS ao_note_recv (
+  id                  BIGSERIAL     PRIMARY KEY,
+  note_no             VARCHAR(14)   NOT NULL UNIQUE,     -- NR + 民國年月日 + 4 碼
+  susp_id             BIGINT        NOT NULL,
+  check_no            VARCHAR(20)   NOT NULL,
+  payer_bank          VARCHAR(30)   NOT NULL DEFAULT '', -- 付款行
+  drawer              VARCHAR(60)   NOT NULL DEFAULT '', -- 發票人
+  amount              NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+  recv_date           DATE          NOT NULL,
+  due_date            DATE          NOT NULL,
+  status              VARCHAR(4)    NOT NULL DEFAULT '收票', -- 收票 / 託收中 / 已兌現 / 退票 / 作廢
+  deposit_bank        VARCHAR(8)    NOT NULL DEFAULT '',
+  deposit_date        DATE,
+  clear_date          DATE,
+  bank_txn_id         BIGINT,
+  clear_voucher       VARCHAR(16),
+  bounce_date         DATE,
+  bounce_reason       VARCHAR(100)  NOT NULL DEFAULT '',
+  bounce_need_voucher BOOLEAN       NOT NULL DEFAULT false,
+  bounce_voucher      VARCHAR(16),
+  memo                VARCHAR(100)  NOT NULL DEFAULT '',
+  created_by          VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at          TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ao_note_recv_x1 ON ao_note_recv (susp_id);
+CREATE INDEX IF NOT EXISTS ao_note_recv_x2 ON ao_note_recv (status, due_date);
+UPDATE gl_accounts SET ctrl = TRUE WHERE code IN ('1131', '2101');
+INSERT INTO gl_account_map (map_key, account_code, note) VALUES
+  ('NOTE_R', '1131', '應收票據'),
+  ('NOTE_P', '2101', '應付票據')
+ON CONFLICT (map_key) DO NOTHING;
 `;

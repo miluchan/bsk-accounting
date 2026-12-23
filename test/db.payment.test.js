@@ -71,14 +71,17 @@ test('理賠付款整合流程', async () => {
   assert.strictEqual((await acct('POST', { op: 'paycfm', ids: [p2.data.id] })).data.skipped.length, 1, '不能重複付款');
 
   let bank = (await acct('GET', { op: 'bank', ...rng })).data;
-  assert.deepStrictEqual(bank.rows.filter((r) => r.dc === 'C').map((r) => [r.ref_no, Number(r.amount)]), [[p1.data.pay_no, 10000], [p2.data.pay_no, 5000]]);
+  // 開票（v1.13 票據管理）：立應付票據，兌現時才記銀存
+  assert.deepStrictEqual(bank.rows.filter((r) => r.dc === 'C').map((r) => [r.ref_no, Number(r.amount)]), [[p1.data.pay_no, 10000]]);
+  const np = (await acct('GET', { op: 'notepay', ...rng })).data;
+  assert.deepStrictEqual(np.map((r) => [r.check_no, r.amount, r.src_no, r.status]), [['AB0012345', 5000, p2.data.pay_no, '已開票']]);
 
   // 支出傳票
   const pv = await acct('GET', { op: 'preview', ...rng });
   const pvPay = pv.data.vouchers.find((v) => v.vtype === 'PAYMENT');
   assert.strictEqual(pvPay.vkind, '支出傳票');
   assert.deepStrictEqual(pvPay.lines.map((l) => [l.account_code, l.dr, l.cr, l.ipolicy1]),
-    [['2141', 10000, 0, iclose], ['2141', 5000, 0, iclose], ['1113', 0, 15000, '']]);
+    [['2141', 10000, 0, iclose], ['2141', 5000, 0, iclose], ['1113', 0, 10000, ''], ['2101', 0, 5000, np[0].note_no]]);
   const c1 = await acct('POST', { op: 'create', ...rng });
   const vno = c1.data.created.find((v) => v.vtype === 'PAYMENT').voucher_no;
   let list = (await acct('GET', { op: 'payments', ...rng })).data;
@@ -92,12 +95,13 @@ test('理賠付款整合流程', async () => {
   list = (await acct('GET', { op: 'payments', ...rng })).data;
   assert.ok(list.every((r) => r.voucher_no === null));
   bank = (await acct('GET', { op: 'bank', ...rng })).data;
-  assert.strictEqual(bank.rows.filter((r) => r.dc === 'C').length, 2);
+  assert.strictEqual(bank.rows.filter((r) => r.dc === 'C').length, 1);
   assert.strictEqual((await acct('POST', { op: 'paycancel', id: p2.data.id })).status, 400, '需原因');
   const cc = await acct('POST', { op: 'paycancel', id: p2.data.id, reason: '支票填錯' });
   assert.strictEqual(cc.status, 200, JSON.stringify(cc.data));
   bank = (await acct('GET', { op: 'bank', ...rng })).data;
-  assert.strictEqual(bank.rows.filter((r) => r.dc === 'C').length, 1, '銀存支出刪除');
+  assert.strictEqual(bank.rows.filter((r) => r.dc === 'C').length, 1);
+  assert.strictEqual((await acct('GET', { op: 'notepay', ...rng })).data[0].status, '作廢', '取消付款 → 支票作廢');
   assert.strictEqual(await claimSta(iclose), 'F');
   pay = (await acct('GET', { op: 'payable' })).data;
   assert.strictEqual(pay[0].unpaid, 5000);
