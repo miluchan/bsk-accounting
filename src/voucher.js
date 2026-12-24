@@ -227,6 +227,9 @@ const VTYPES = {
   NRBNC: { kind: '轉帳傳票', label: '退票' },
   NPCLR: { kind: '支出傳票', label: '應付票據兌現' },
   NPISSUE: { kind: '轉帳傳票', label: '開票（其他）' },
+  FAACQ: { kind: '轉帳傳票', label: '資產取得' },
+  FADEPR: { kind: '轉帳傳票', label: '提列折舊' },
+  FADISP: { kind: '轉帳傳票', label: '資產處分' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 

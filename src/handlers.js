@@ -281,6 +281,54 @@ const handlers = {
           if (body.pay_date && !f.pay_date) throw new HttpError(400, '退費日格式錯誤（民國 7 碼）');
           return ok(await db.createRefund(f, user.c));
         }
+        // ── 固定資產 ──
+        case 'facat': {
+          const f = { code: txt(body.code, 6).toUpperCase(), name: txt(body.name, 30), asset_code: txt(body.asset_code, 10), acc_code: txt(body.acc_code, 10),
+            exp_code: txt(body.exp_code, 10), life_months: Number(body.life_months || 0), salvage_rate: Number(body.salvage_rate || 0), active: body.active !== false };
+          if (!/^[A-Z0-9]{2,6}$/.test(f.code)) throw new HttpError(400, '類別代號 2～6 碼英數字');
+          if (!f.name) throw new HttpError(400, '請輸入類別名稱');
+          if (!Number.isInteger(f.life_months) || f.life_months < 0 || f.life_months > 1200) throw new HttpError(400, '耐用月數 0～1200');
+          if (!(f.salvage_rate >= 0 && f.salvage_rate < 1)) throw new HttpError(400, '殘值率需在 0～1 之間（例如 0.1）');
+          return ok(await db.fa.saveCategory(f));
+        }
+        case 'faadd': {
+          const num = (v) => (v === '' || v === undefined || v === null ? null : Number(String(v).replace(/,/g, '')));
+          const f = { mode: body.mode === 'opening' ? 'opening' : 'acquire', category: txt(body.category, 6), name: txt(body.name, 60), spec: txt(body.spec, 100),
+            tag_no: txt(body.tag_no, 30), acquire_date: isoDate(body.acquire_date), cost: num(body.cost), salvage: num(body.salvage), life_months: num(body.life_months),
+            opening_period: body.opening_period ? period(body.opening_period) : null, opening_acc: num(body.opening_acc) || 0,
+            location: txt(body.location, 40), custodian: txt(body.custodian, 30), vendor: txt(body.vendor, 60), invoice_no: txt(body.invoice_no, 20), memo: txt(body.memo, 100),
+            pay: body.pay === 'contra' ? 'contra' : 'bank', bank_code: txt(body.bank_code, 8), contra_code: txt(body.contra_code, 10) };
+          if (!f.name) throw new HttpError(400, '請輸入資產名稱');
+          if (!f.acquire_date) throw new HttpError(400, '取得日格式錯誤（民國 7 碼）');
+          if (!Number.isInteger(f.cost) || f.cost <= 0) throw new HttpError(400, '成本需為正整數');
+          for (const k of ['salvage', 'life_months']) if (f[k] !== null && (!Number.isInteger(f[k]) || f[k] < 0)) throw new HttpError(400, `${k === 'salvage' ? '殘值' : '耐用月數'}需為 0 或正整數`);
+          if (f.mode === 'opening' && !f.opening_period) throw new HttpError(400, '請輸入系統起提月份');
+          if (f.mode === 'acquire' && f.pay === 'contra' && !f.contra_code) throw new HttpError(400, '請輸入對方科目');
+          return ok(await db.fa.add(f, user.c));
+        }
+        case 'faedit': return ok(await db.fa.edit(Number(body.id), { name: txt(body.name, 60), spec: txt(body.spec, 100), tag_no: txt(body.tag_no, 30),
+          vendor: txt(body.vendor, 60), invoice_no: txt(body.invoice_no, 20), memo: txt(body.memo, 100) }));
+        case 'famove': return ok(await db.fa.move(Number(body.id), { location: body.location === undefined ? undefined : txt(body.location, 40),
+          custodian: body.custodian === undefined ? undefined : txt(body.custodian, 30), status: ['使用中', '閒置'].includes(body.status) ? body.status : undefined,
+          day: body.day ? isoDate(body.day) : null, memo: txt(body.memo, 60) }, user.c));
+        case 'facancel': {
+          if (!txt(body.reason, 50)) throw new HttpError(400, '請輸入原因');
+          return ok(await db.fa.cancel(Number(body.id), txt(body.reason, 50), user.c));
+        }
+        case 'fadispose': {
+          const f = { kind: body.kind === '出售' ? '出售' : '報廢', day: isoDate(body.day), proceeds: Number(String(body.proceeds || 0).replace(/,/g, '')),
+            bank_code: txt(body.bank_code, 8), buyer: txt(body.buyer, 40), memo: txt(body.memo, 60) };
+          if (!f.day) throw new HttpError(400, '處分日格式錯誤（民國 7 碼）');
+          if (!Number.isInteger(f.proceeds) || f.proceeds < 0) throw new HttpError(400, '售價需為 0 或正整數');
+          return ok(await db.fa.dispose(Number(body.id), f, user.c));
+        }
+        case 'faundispose': return ok(await db.fa.undispose(Number(body.id)));
+        case 'fadeprrun': return ok(await db.fa.deprRun(period(body.period), user.c));
+        case 'fadeprcancel': return ok(await db.fa.deprCancel(period(body.period)));
+        case 'facountstart': return ok(await db.fa.countStart(body.day ? isoDate(body.day) : null, txt(body.note, 100), user.c));
+        case 'facountset': return ok(await db.fa.countSet(Number(body.id), { result: ['相符', '短少', '位置不符', '待報廢'].includes(body.result) ? body.result : '',
+          actual_location: txt(body.actual_location, 40), note: txt(body.note, 100) }));
+        case 'facountfinish': return ok(await db.fa.countFinish(Number(body.id), user.c));
         // ── 票據管理 ──
         case 'checkbook': {
           if (!txt(body.bank_code, 8)) throw new HttpError(400, '請選擇帳戶');
@@ -535,6 +583,14 @@ const handlers = {
         }
         return ok(await db.listLedger({ kw: String(query.kw || '').trim(), frcvpay: query.frcvpay || '', ftype: query.ftype || '' }));
       }
+      case 'facats': return ok(await db.fa.listCategories());
+      case 'falist': return ok(await db.fa.list({ status: txt(query.status, 4), category: txt(query.category, 6), kw: txt(query.kw, 40), asOf: query.as_of ? isoDate(query.as_of) : null }));
+      case 'fa': return ok(await db.fa.get(Number(query.id)));
+      case 'fadepr': return ok(await db.fa.deprPreview(period(query.period)));
+      case 'fadeprruns': return ok(await db.fa.deprRuns());
+      case 'famove': return ok(await db.fa.movement(period(query.from), period(query.to || query.from)));
+      case 'facounts': return ok(await db.fa.countList());
+      case 'facountitems': return ok(await db.fa.countItems(Number(query.id)));
       case 'checkbooks': return ok(await db.notes.listBooks());
       case 'nextcheck': return ok(await db.notes.nextCheck(txt(query.bank_code, 8)));
       case 'notepay': case 'noterecvlist': {

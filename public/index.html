@@ -21,6 +21,7 @@
   <button role="tab" data-tab="susp">暫收管理</button>
   <button role="tab" data-tab="bank">銀存管理</button>
   <button role="tab" data-tab="notes">票據管理</button>
+  <button role="tab" data-tab="fa">固定資產</button>
   <button role="tab" data-tab="pay">理賠付款</button>
   <button role="tab" data-tab="refund">退保費</button>
   <button role="tab" data-tab="comm">佣金</button>
@@ -204,6 +205,45 @@
     <h3 class="sec">支票簿 <small class="hint">登錄後，開票的票號需在支票簿內、不可重複；填錯撕毀的空白支票請登錄作廢</small></h3>
     <div class="bar"><button type="button" id="btnCbNew">新增支票簿…</button><button type="button" id="btnCbVoid">作廢空白支票…</button></div>
     <div id="cbOut"></div>
+  </section>
+
+  <!-- 固定資產 -->
+  <section id="tab-fa" class="panel hidden">
+    <h3 class="sec">財產目錄 <small class="hint">資本化門檻 8 萬元；直線法、取得當月起提；資產、累計折舊科目由本作業產生傳票</small></h3>
+    <div class="bar">
+      <label>狀態 <select id="faStatus"><option value="在帳">在帳（使用中＋閒置）</option><option value="">全部</option><option>使用中</option><option>閒置</option><option>已出售</option><option>已報廢</option><option>作廢</option></select></label>
+      <label>類別 <select id="faCat"><option value="">全部</option></select></label>
+      <label>關鍵字 <input id="faKw" style="width:160px" placeholder="編號／標籤／名稱／保管人"></label>
+      <button type="button" id="btnFa">查詢</button>
+      <button type="button" id="btnFaNew" class="primary">新增資產…</button>
+      <button type="button" id="btnFaOpen">期初建檔…</button>
+      <button type="button" id="btnFaCsv">匯出 CSV</button>
+      <button type="button" id="btnFaCat">類別設定…</button>
+    </div>
+    <div id="faSum" class="summary"></div>
+    <div id="faOut"></div>
+
+    <h3 class="sec">提列折舊 <small class="hint">每月一次，月底後提列（可先試算）；傳票日為月底，在「傳票開立」一併開立</small></h3>
+    <div class="bar">
+      <label>月份 <input id="fdPeriod" maxlength="5" inputmode="numeric" style="width:70px"></label>
+      <button type="button" id="btnFdCalc">試算</button>
+      <button type="button" id="btnFdRun" class="primary">提列</button>
+      <button type="button" id="btnFdCancel" class="danger">取消提列</button>
+    </div>
+    <div id="fdOut"></div>
+    <div id="fdRuns"></div>
+
+    <h3 class="sec">資產增減表 <small class="hint">依類別：期初、增加、處分、提列折舊、期末，並與總帳（已過帳）比對</small></h3>
+    <div class="bar">
+      <label>月份 <input id="fmFrom" maxlength="5" inputmode="numeric" style="width:70px"></label>
+      <label>至 <input id="fmTo" maxlength="5" inputmode="numeric" style="width:70px"></label>
+      <button type="button" id="btnFm">產生</button><button type="button" id="btnFmPrint">列印</button>
+    </div>
+    <div id="fmOut"></div>
+
+    <h3 class="sec">財產盤點</h3>
+    <div class="bar"><button type="button" id="btnFcStart">開始盤點</button></div>
+    <div id="fcOut"></div>
   </section>
 
   <!-- 理賠付款 -->

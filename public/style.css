@@ -161,3 +161,10 @@ table.recon tr.item td { color: #555; font-size: 13px; padding-left: 28px; }
 .tag.退票 { background: #fde2df; color: var(--bad); }
 .tag.已開票 { background: #fff3cd; color: #7a5b00; }
 .tag.已寄出 { background: #e3e7f7; color: #34408a; }
+
+/* 固定資產 */
+.tag.使用中 { background: #dcefdc; color: var(--ok); }
+.tag.閒置 { background: #fff3cd; color: #7a5b00; }
+.tag.已出售, .tag.已報廢 { background: #eee; color: #666; }
+.tag.盤點中 { background: #fff3cd; color: #7a5b00; }
+.tag.已完成 { background: #dcefdc; color: var(--ok); }

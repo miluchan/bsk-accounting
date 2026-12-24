@@ -748,4 +748,117 @@ UPDATE ao_plyedr_prem a SET iacc = s.voucher_no, dacc = COALESCE(a.dacc, v.vdate
 UPDATE ao_plyedr_prem a SET ircv_acc = s.voucher_no, drcv_acc = COALESCE(a.drcv_acc, v.vdate)
   FROM gl_voucher_src s JOIN gl_voucher v ON v.voucher_no = s.voucher_no
  WHERE s.ledger_id = a.id AND s.vtype = 'RECEIPT' AND rtrim(a.ircv_acc) = '' AND v.status <> '作廢';
+
+-- ═════════ 第五階段：固定資產（v1.14）═════════
+CREATE TABLE IF NOT EXISTS ao_fa_category (
+  code         VARCHAR(6)   PRIMARY KEY,
+  name         VARCHAR(30)  NOT NULL,
+  asset_code   VARCHAR(10)  NOT NULL,                 -- 資產科目
+  acc_code     VARCHAR(10)  NOT NULL DEFAULT '',      -- 累計折舊（攤銷）科目；土地空白
+  exp_code     VARCHAR(10)  NOT NULL DEFAULT '',      -- 折舊（攤銷）費用科目
+  life_months  INTEGER      NOT NULL DEFAULT 0,       -- 預設耐用月數（0＝不提折舊）
+  salvage_rate NUMERIC(6,4) NOT NULL DEFAULT 0,       -- 預設殘值率
+  active       BOOLEAN      NOT NULL DEFAULT true
+);
+-- 預設類別（耐用年限請依會計師意見調整）
+INSERT INTO ao_fa_category (code, name, asset_code, acc_code, exp_code, life_months, salvage_rate) VALUES
+  ('LAND', '土地', '1301', '', '', 0, 0),
+  ('BLDG', '房屋及建築', '1302', '1312', '6114', 600, 0),
+  ('COMP', '電腦設備', '1303', '1313', '6114', 72, 0),
+  ('VEH', '運輸設備', '1304', '1314', '6114', 60, 0),
+  ('OFFC', '辦公設備', '1305', '1315', '6114', 60, 0),
+  ('LHI', '租賃改良', '1306', '1316', '6114', 60, 0),
+  ('SOFT', '電腦軟體', '1401', '1402', '6115', 72, 0)
+ON CONFLICT (code) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS ao_fa_asset (
+  id            BIGSERIAL     PRIMARY KEY,
+  asset_no      VARCHAR(14)   NOT NULL UNIQUE,         -- FA + 民國年月日 + 4 碼
+  tag_no        VARCHAR(30)   NOT NULL DEFAULT '',     -- 財產標籤號
+  name          VARCHAR(60)   NOT NULL,
+  spec          VARCHAR(100)  NOT NULL DEFAULT '',
+  category      VARCHAR(6)    NOT NULL REFERENCES ao_fa_category(code),
+  acquire_date  DATE          NOT NULL,
+  cost          NUMERIC(14,0) NOT NULL CHECK (cost > 0),
+  salvage       NUMERIC(14,0) NOT NULL DEFAULT 0,
+  life_months   INTEGER       NOT NULL,
+  start_period  CHAR(7)       NOT NULL,                -- 系統起提月份 YYYY-MM
+  opening_acc   NUMERIC(14,0) NOT NULL DEFAULT 0,      -- 期初累計折舊（期初建檔）
+  location      VARCHAR(40)   NOT NULL DEFAULT '',
+  custodian     VARCHAR(30)   NOT NULL DEFAULT '',
+  vendor        VARCHAR(60)   NOT NULL DEFAULT '',
+  invoice_no    VARCHAR(20)   NOT NULL DEFAULT '',
+  source        VARCHAR(4)    NOT NULL DEFAULT '取得', -- 取得 / 期初
+  status        VARCHAR(4)    NOT NULL DEFAULT '使用中', -- 使用中 / 閒置 / 已出售 / 已報廢 / 作廢
+  disposed_date DATE,
+  memo          VARCHAR(100)  NOT NULL DEFAULT '',
+  created_by    VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+-- v1.14.1：軟硬體耐用年限改 6 年（72 個月；取得當月起提，前後兩個不滿年合計 1 年＋中間 5 個整年）
+UPDATE ao_fa_category c SET life_months = 72
+ WHERE c.code IN ('COMP', 'SOFT') AND c.life_months IN (36, 60)
+   AND NOT EXISTS (SELECT 1 FROM ao_fa_asset a WHERE a.category = c.code);
+CREATE INDEX IF NOT EXISTS ao_fa_asset_x1 ON ao_fa_asset (category, status);
+
+CREATE TABLE IF NOT EXISTS ao_fa_change (
+  id          BIGSERIAL     PRIMARY KEY,
+  asset_id    BIGINT        NOT NULL,
+  kind        VARCHAR(4)    NOT NULL,                  -- 期初 / 取得 / 移轉 / 閒置 / 復用 / 出售 / 報廢
+  change_date DATE          NOT NULL,
+  amount      NUMERIC(14,0) NOT NULL DEFAULT 0,        -- 取得、處分：成本
+  acc_depr    NUMERIC(14,0) NOT NULL DEFAULT 0,        -- 處分時累計折舊
+  proceeds    NUMERIC(14,0) NOT NULL DEFAULT 0,        -- 出售價款
+  gain        NUMERIC(14,0) NOT NULL DEFAULT 0,        -- 處分損益（正＝利益）
+  contra_code VARCHAR(10)   NOT NULL DEFAULT '',
+  bank_code   VARCHAR(8)    NOT NULL DEFAULT '',
+  bank_txn_id BIGINT,
+  voucher_no  VARCHAR(16),
+  memo        VARCHAR(100)  NOT NULL DEFAULT '',
+  created_by  VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at  TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ao_fa_change_x1 ON ao_fa_change (asset_id);
+
+CREATE TABLE IF NOT EXISTS ao_fa_depr_run (
+  id         BIGSERIAL     PRIMARY KEY,
+  period     CHAR(7)       NOT NULL UNIQUE,
+  run_date   DATE          NOT NULL,                   -- 傳票日＝月底
+  total      NUMERIC(14,0) NOT NULL,
+  cnt        INTEGER       NOT NULL,
+  voucher_no VARCHAR(16),
+  run_by     VARCHAR(10)   NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ao_fa_depr (
+  run_id   BIGINT        NOT NULL,
+  asset_id BIGINT        NOT NULL,
+  period   CHAR(7)       NOT NULL,
+  amount   NUMERIC(14,0) NOT NULL,
+  PRIMARY KEY (asset_id, period)
+);
+
+CREATE TABLE IF NOT EXISTS ao_fa_count_batch (
+  id          BIGSERIAL    PRIMARY KEY,
+  count_no    VARCHAR(14)  NOT NULL UNIQUE,            -- FC + 民國年月日 + 4 碼
+  count_date  DATE         NOT NULL,
+  status      VARCHAR(4)   NOT NULL DEFAULT '盤點中',  -- 盤點中 / 已完成
+  note        VARCHAR(100) NOT NULL DEFAULT '',
+  created_by  VARCHAR(10)  NOT NULL DEFAULT '',
+  finished_by VARCHAR(10)  NOT NULL DEFAULT '',
+  finished_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS ao_fa_count (
+  id              BIGSERIAL    PRIMARY KEY,
+  batch_id        BIGINT       NOT NULL,
+  asset_id        BIGINT       NOT NULL,
+  book_location   VARCHAR(40)  NOT NULL DEFAULT '',
+  book_custodian  VARCHAR(30)  NOT NULL DEFAULT '',
+  result          VARCHAR(6)   NOT NULL DEFAULT '',    -- 相符 / 短少 / 位置不符 / 待報廢
+  actual_location VARCHAR(40)  NOT NULL DEFAULT '',
+  note            VARCHAR(100) NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ao_fa_count_x1 ON ao_fa_count (batch_id);
+-- 固定資產、累計折舊科目設為有子帳（由本作業產生傳票）
+UPDATE gl_accounts SET ctrl = TRUE WHERE code IN ('1302', '1303', '1304', '1305', '1306', '1312', '1313', '1314', '1315', '1316', '1401', '1402');
 `;

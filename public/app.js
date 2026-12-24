@@ -62,6 +62,7 @@
     if (b.dataset.tab === 'susp' && !b.dataset.loaded) { b.dataset.loaded = '1'; initSusp(); }
     if (b.dataset.tab === 'bank' && !b.dataset.loaded) { b.dataset.loaded = '1'; initBank(); }
     if (b.dataset.tab === 'notes' && !b.dataset.loaded) { b.dataset.loaded = '1'; initNotes(); }
+    if (b.dataset.tab === 'fa' && !b.dataset.loaded) { b.dataset.loaded = '1'; initFa(); }
     if (b.dataset.tab === 'ri' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiMaster(); }
     if (b.dataset.tab === 'ristmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiStmts(); }
     if (b.dataset.tab === 'manual' && !b.dataset.loaded) { b.dataset.loaded = '1'; initManual(); }
@@ -2120,6 +2121,208 @@
   '票號格式：0～4 個英文字母＋固定位數數字，例如 AB0000001～AB0000050。');
   $('btnCbVoid').onclick = () => askForm('作廢空白支票', [{ id: 'bank', label: '帳戶', type: 'bank' }, { id: 'no', label: '票號', value: '' }, { id: 'reason', label: '原因', value: '填錯撕毀' }],
     async (v) => { await post({ op: 'checkvoid', bank_code: v.bank, check_no: v.no, reason: v.reason }); toast('已登錄作廢'); await loadCb(); });
+
+  // ═════════ 固定資產 ═════════
+  let faRows = []; let faCats = []; let fmData = null;
+  const p5 = (iso) => roc(iso).slice(0, 5);
+  const pr = (p) => (p && /^\d{4}-\d{2}$/.test(p) ? `${Number(p.slice(0, 4)) - 1911}/${p.slice(5, 7)}` : esc(p || ''));
+  function initFa() {
+    const pm = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 2, 1)).toISOString().slice(0, 10);
+    $('fdPeriod').value = p5(pm); $('fmFrom').value = p5(`${today.slice(0, 4)}-01-01`); $('fmTo').value = p5(today);
+    get('bankaccts').then((a) => { if (!nbAccts.length) nbAccts = a.filter((x) => x.active); }).catch(() => {});
+    loadFaCats().then(() => Promise.all([loadFa(), loadFdRuns(), loadFc()])).catch((e) => toast(e.message, true));
+  }
+  async function loadFaCats() {
+    faCats = await get('facats');
+    const cur = $('faCat').value;
+    $('faCat').innerHTML = `<option value="">全部</option>${faCats.map((c) => `<option value="${esc(c.code)}">${esc(c.name)}</option>`).join('')}`;
+    $('faCat').value = cur;
+  }
+  async function loadFa() {
+    faRows = await get('falist', { status: $('faStatus').value, category: $('faCat').value, kw: $('faKw').value.trim() });
+    const live = faRows.filter((r) => ['使用中', '閒置'].includes(r.status));
+    $('faSum').innerHTML = `<div class="card"><small>在帳資產</small><b>${live.length} 項</b></div><div class="card"><small>成本</small><b>${num(live.reduce((t, r) => t + r.cost, 0))}</b></div>
+      <div class="card"><small>累計折舊</small><b>${num(live.reduce((t, r) => t + r.acc, 0))}</b></div><div class="card"><small>帳面價值</small><b>${num(live.reduce((t, r) => t + r.nbv, 0))}</b></div>`;
+    $('faOut').innerHTML = faRows.length ? `<div class="wrap"><table class="t"><thead><tr><th>財產編號</th><th>標籤</th><th>名稱</th><th>類別</th><th>取得日</th><th class="n">成本</th><th class="n">累計折舊</th><th class="n">帳面價值</th><th class="n">耐用</th><th>地點／保管人</th><th>狀態</th><th></th></tr></thead><tbody>
+      ${faRows.map((r, i) => `<tr${['已出售', '已報廢', '作廢'].includes(r.status) ? ' class="muted"' : ''}><td class="mono">${esc(r.asset_no)}</td><td class="mono">${esc(r.tag_no)}</td><td>${esc(r.name)}${r.spec ? `<br><small>${esc(r.spec)}</small>` : ''}</td>
+        <td>${esc(r.cat_name)}</td><td>${rocShow(r.acquire_date)}${r.source === '期初' ? '<br><small>期初建檔</small>' : ''}</td><td class="n money">${num(r.cost)}</td><td class="n">${num(r.acc)}</td><td class="n money">${num(r.nbv)}</td>
+        <td class="n">${r.life_months ? `${r.life_months} 月` : '不提'}</td><td>${esc(r.location)}${r.custodian ? `<br><small>${esc(r.custodian)}</small>` : ''}</td><td>${tag(r.status)}</td>
+        <td><button class="small faGo" data-i="${i}">明細</button></td></tr>`).join('')}</tbody></table></div>` : empty('查無資產');
+  }
+  $('btnFa').onclick = (e) => busy(e.target, loadFa);
+  $('faStatus').onchange = $('faCat').onchange = () => loadFa().catch((e) => toast(e.message, true));
+  $('btnFaCsv').onclick = () => csv(`財產目錄_${roc(today)}.csv`, [['財產編號', '標籤', '名稱', '規格', '類別', '取得日', '成本', '殘值', '耐用月數', '累計折舊', '帳面價值', '地點', '保管人', '廠商', '發票號碼', '狀態'],
+    ...faRows.map((r) => [r.asset_no, r.tag_no, r.name, r.spec, r.cat_name, roc(r.acquire_date), r.cost, r.salvage, r.life_months, r.acc, r.nbv, r.location, r.custodian, r.vendor, r.invoice_no, r.status])]);
+
+  /** 新增資產／期初建檔 */
+  function faForm(opening) {
+    const catOpts = faCats.filter((c) => c.active).map((c) => `<option value="${esc(c.code)}">${esc(c.name)}（${c.life_months ? `${c.life_months} 月` : '不提折舊'}）</option>`).join('');
+    modal(opening ? '期初建檔（系統上線前已有的資產）' : '新增資產（本期取得）', `<div class="form">
+        <label class="r" for="fnCat">類別</label><select id="fnCat">${catOpts}</select>
+        <label class="r" for="fnName">名稱</label><input id="fnName" maxlength="60">
+        <label class="r" for="fnSpec">規格</label><input id="fnSpec" maxlength="100">
+        <label class="r" for="fnTag">財產標籤號</label><input id="fnTag" maxlength="30">
+        <label class="r" for="fnDate">取得日</label><input id="fnDate" class="d7" maxlength="7" inputmode="numeric" value="${opening ? '' : roc(today)}">
+        <label class="r" for="fnCost">成本</label><input id="fnCost" inputmode="numeric" placeholder="含稅（進項稅額不扣抵）">
+        <label class="r" for="fnSal">殘值</label><input id="fnSal" inputmode="numeric" placeholder="空白＝依類別殘值率">
+        <label class="r" for="fnLife">耐用月數</label><input id="fnLife" inputmode="numeric" placeholder="空白＝依類別">
+        ${opening ? `<label class="r" for="fnOp">系統起提月份</label><input id="fnOp" maxlength="5" inputmode="numeric" placeholder="例 11512">
+        <label class="r" for="fnOa">期初累計折舊</label><input id="fnOa" inputmode="numeric" placeholder="起提月份前已提的累計折舊">` : `
+        <label class="r">付款</label><div class="radios"><label><input type="radio" name="fnPay" value="bank" checked> 銀行付款</label><label><input type="radio" name="fnPay" value="contra"> 對方科目（應付費用等）</label></div>
+        <label class="r fn-b" for="fnBank">付款帳戶</label><select id="fnBank" class="fn-b">${bankOpts()}</select>
+        <label class="r fn-c hidden" for="fnContra">對方科目</label><input id="fnContra" class="fn-c hidden" maxlength="10" placeholder="例 2111 應付費用">`}
+        <label class="r" for="fnLoc">存放地點</label><input id="fnLoc" maxlength="40">
+        <label class="r" for="fnCus">保管人</label><input id="fnCus" maxlength="30">
+        <label class="r" for="fnVen">廠商</label><input id="fnVen" maxlength="60">
+        <label class="r" for="fnInv">發票號碼</label><input id="fnInv" maxlength="20">
+        <label class="r" for="fnMemo">備註</label><input id="fnMemo" maxlength="100"></div>
+      <p class="hint">${opening ? '期初建檔不開傳票（資產與累計折舊已在開帳餘額）；系統從起提月份開始提折舊，最後一個月補足尾差。' : '開立「資產取得」傳票：借 資產科目／貸 銀行存款（並記銀存支出）或對方科目。成本未達 8 萬元請列費用。'}</p>
+      <div class="form-actions"><button type="button" id="fnGo" class="primary">${opening ? '建檔' : '新增'}</button></div>`, true);
+    if (!opening) document.querySelectorAll('input[name=fnPay]').forEach((x) => x.addEventListener('change', () => {
+      const c = document.querySelector('input[name=fnPay]:checked').value === 'contra';
+      document.querySelectorAll('.fn-b').forEach((y) => y.classList.toggle('hidden', c)); document.querySelectorAll('.fn-c').forEach((y) => y.classList.toggle('hidden', !c));
+    }));
+    $('fnGo').onclick = (ev) => busy(ev.target, async () => {
+      const d = await post({ op: 'faadd', mode: opening ? 'opening' : 'acquire', category: $('fnCat').value, name: $('fnName').value, spec: $('fnSpec').value, tag_no: $('fnTag').value,
+        acquire_date: $('fnDate').value, cost: $('fnCost').value.replace(/,/g, ''), salvage: $('fnSal').value.replace(/,/g, ''), life_months: $('fnLife').value,
+        opening_period: opening ? $('fnOp').value : '', opening_acc: opening ? $('fnOa').value.replace(/,/g, '') : '',
+        pay: opening ? '' : document.querySelector('input[name=fnPay]:checked').value, bank_code: opening ? '' : $('fnBank').value, contra_code: opening ? '' : $('fnContra').value,
+        location: $('fnLoc').value, custodian: $('fnCus').value, vendor: $('fnVen').value, invoice_no: $('fnInv').value, memo: $('fnMemo').value });
+      $('modal').classList.add('hidden'); toast(`已${opening ? '建檔' : '新增'} ${d.asset_no}`); await loadFa();
+    });
+  }
+  $('btnFaNew').onclick = () => faForm(false);
+  $('btnFaOpen').onclick = () => faForm(true);
+
+  async function openFa(id) {
+    const a = await get('fa', { id });
+    const live = ['使用中', '閒置'].includes(a.status);
+    const acq = a.changes.find((c) => c.kind === '取得');
+    const disp = a.changes.find((c) => ['出售', '報廢'].includes(c.kind));
+    const vl = (no) => (no ? `<a href="#" class="faV mono" data-no="${esc(no)}">${esc(no)}</a>` : '');
+    modal(`資產　${a.asset_no}　${a.name}`, `<div class="kv">
+        <div><span>類別</span>${esc(a.cat_name)}</div><div><span>標籤</span>${esc(a.tag_no)}</div><div><span>狀態</span>${tag(a.status)}</div>
+        <div><span>取得日</span>${rocShow(a.acquire_date)}${a.source === '期初' ? '（期初建檔）' : ''}</div><div><span>成本</span>${num(a.cost)}</div><div><span>殘值</span>${num(a.salvage)}</div>
+        <div><span>耐用</span>${a.life_months ? `${a.life_months} 月，${pr(a.start_period)} 起提` : '不提折舊'}</div><div><span>累計折舊</span>${num(a.acc)}${a.opening_acc ? `<br><small>含期初 ${num(a.opening_acc)}</small>` : ''}</div>
+        <div><span>帳面價值</span><b>${num(a.cost - a.acc)}</b></div><div><span>地點／保管人</span>${esc(a.location)} ${esc(a.custodian)}</div><div><span>廠商／發票</span>${esc(a.vendor)} ${esc(a.invoice_no)}</div>
+        ${a.memo ? `<div style="grid-column:1/-1"><span>備註</span>${esc(a.memo)}</div>` : ''}</div>
+      <h4>異動</h4><div class="wrap"><table class="t"><thead><tr><th>日期</th><th>類別</th><th class="n">金額</th><th class="n">累計折舊</th><th class="n">售價</th><th class="n">損益</th><th>說明</th><th>傳票</th></tr></thead><tbody>
+        ${a.changes.map((c) => `<tr><td>${rocShow(c.change_date)}</td><td>${esc(c.kind)}</td><td class="n">${c.amount ? num(c.amount) : ''}</td><td class="n">${c.acc_depr ? num(c.acc_depr) : ''}</td>
+          <td class="n">${c.proceeds ? num(c.proceeds) : ''}</td><td class="n">${c.gain ? num(c.gain) : ''}</td><td>${esc(c.memo)}</td><td>${vl(c.voucher_no) || (['取得', '出售', '報廢'].includes(c.kind) ? '<small>待開立</small>' : '')}</td></tr>`).join('')}</tbody></table></div>
+      ${a.depr.length ? `<h4>折舊（${a.depr.length} 個月，合計 ${num(a.depr.reduce((t, x) => t + x.amount, 0))}）</h4><p class="hint">${a.depr.slice(-12).map((x) => `${pr(x.period)}：${num(x.amount)}`).join('　')}</p>` : ''}
+      <div class="sp-actions">
+        ${live ? '<button type="button" id="faE">修改資料</button><button type="button" id="faM">移轉／閒置／復用</button><button type="button" id="faD" class="danger">出售／報廢</button>' : ''}
+        ${live && !a.depr.length && !(acq && acq.voucher_no) ? '<button type="button" id="faX" class="danger">取消（登錄錯誤）</button>' : ''}
+        ${disp && !disp.voucher_no ? '<button type="button" id="faU" class="danger">取消處分</button>' : ''}
+      </div>`, true);
+    const back = async () => { await openFa(id); await loadFa(); };
+    $('mBody').querySelectorAll('.faV').forEach((x) => x.addEventListener('click', (ev) => { ev.preventDefault(); openVoucher(x.dataset.no); }));
+    if ($('faE')) $('faE').onclick = () => askForm('修改資料', [{ id: 'name', label: '名稱', value: a.name }, { id: 'spec', label: '規格', value: a.spec }, { id: 'tag', label: '財產標籤號', value: a.tag_no },
+      { id: 'ven', label: '廠商', value: a.vendor }, { id: 'inv', label: '發票號碼', value: a.invoice_no }, { id: 'memo', label: '備註', value: a.memo }],
+    async (v) => { await post({ op: 'faedit', id, name: v.name, spec: v.spec, tag_no: v.tag, vendor: v.ven, invoice_no: v.inv, memo: v.memo }); toast('已修改'); await back(); },
+    '成本、殘值、耐用月數等金額欄位不能修改；登錄錯誤請「取消」後重新新增。');
+    if ($('faM')) $('faM').onclick = () => askForm('移轉／閒置／復用', [{ id: 'loc', label: '存放地點', value: a.location }, { id: 'cus', label: '保管人', value: a.custodian },
+      { id: 'st', label: '狀態（使用中／閒置）', value: a.status }, { id: 'day', label: '日期', type: 'date', value: roc(today) }, { id: 'memo', label: '說明', value: '' }],
+    async (v) => { await post({ op: 'famove', id, location: v.loc, custodian: v.cus, status: v.st.trim(), day: v.day, memo: v.memo }); toast('已登錄'); await back(); },
+    '閒置資產仍照常提列折舊。');
+    if ($('faD')) $('faD').onclick = () => askForm('出售／報廢', [{ id: 'kind', label: '處分（出售／報廢）', value: '報廢' }, { id: 'day', label: '處分日', type: 'date', value: roc(today) },
+      { id: 'price', label: '售價（報廢填 0）', value: '0' }, { id: 'bank', label: '收款帳戶', type: 'bank' }, { id: 'buyer', label: '買受人', value: '' }, { id: 'memo', label: '說明', value: '' }],
+    async (v) => { const d = await post({ op: 'fadispose', id, kind: v.kind.trim(), day: v.day, proceeds: v.price.replace(/,/g, ''), bank_code: v.bank, buyer: v.buyer, memo: v.memo });
+      toast(`已處分：累計折舊 ${num(d.acc)}，處分${d.gain >= 0 ? '利益' : '損失'} ${num(Math.abs(d.gain))}`); await back(); },
+    '處分當月不提折舊，前一個月的折舊須已提列。傳票：借 累計折舊、銀行存款（售價）、處分損失／貸 資產成本、處分利益。出售固定資產的營業稅請與會計師確認後另行處理。');
+    if ($('faX')) $('faX').onclick = (ev) => { const r = prompt('取消這筆資產（銀存支出一併刪除）。請輸入原因：'); if (r && r.trim()) busy(ev.target, async () => { await post({ op: 'facancel', id, reason: r }); toast('已取消'); $('modal').classList.add('hidden'); await loadFa(); }); };
+    if ($('faU')) $('faU').onclick = (ev) => { if (confirm('取消處分？資產回到使用中。')) busy(ev.target, async () => { await post({ op: 'faundispose', id }); toast('已取消處分'); await back(); }); };
+  }
+  $('faOut').addEventListener('click', (e) => { if (e.target.classList.contains('faGo')) openFa(faRows[Number(e.target.dataset.i)].id).catch((err) => toast(err.message, true)); });
+
+  // 類別設定
+  $('btnFaCat').onclick = () => {
+    const row = (c, i) => `<tr><td><input class="fcC" data-i="${i}" value="${esc(c.code || '')}" maxlength="6" style="width:60px"${c.code ? ' disabled' : ''}></td>
+      <td><input class="fcN" value="${esc(c.name || '')}" maxlength="30" style="width:110px"></td><td><input class="fcA" value="${esc(c.asset_code || '')}" style="width:60px"></td>
+      <td><input class="fcD" value="${esc(c.acc_code || '')}" style="width:60px"></td><td><input class="fcE" value="${esc(c.exp_code || '')}" style="width:60px"></td>
+      <td><input class="fcL" value="${c.life_months ?? ''}" style="width:60px;text-align:right"></td><td><input class="fcS" value="${c.salvage_rate ?? 0}" style="width:60px;text-align:right"></td>
+      <td><input type="checkbox" class="fcT"${c.active === false ? '' : ' checked'}></td><td><button class="small primary fcSave" data-i="${i}">儲存</button></td></tr>`;
+    const all = [...faCats, {}];
+    modal('資產類別設定', `<div class="wrap"><table class="t"><thead><tr><th>代號</th><th>名稱</th><th>資產科目</th><th>累計折舊</th><th>折舊費用</th><th>耐用月數</th><th>殘值率</th><th>使用</th><th></th></tr></thead><tbody>
+      ${all.map(row).join('')}</tbody></table></div><p class="hint">耐用年限請依會計師意見（可參考「固定資產耐用年數表」）；耐用月數 0＝不提折舊（土地）。已有資產的類別不能改資產、累計折舊科目。最後一列可新增類別。</p>`, true);
+    $('mBody').querySelectorAll('.fcSave').forEach((b) => b.addEventListener('click', () => {
+      const tr = b.closest('tr'); const v = (cls) => tr.querySelector(cls);
+      busy(b, async () => {
+        await post({ op: 'facat', code: v('.fcC').value, name: v('.fcN').value, asset_code: v('.fcA').value, acc_code: v('.fcD').value, exp_code: v('.fcE').value,
+          life_months: v('.fcL').value, salvage_rate: v('.fcS').value, active: v('.fcT').checked });
+        toast('已儲存'); await loadFaCats(); $('btnFaCat').onclick();
+      });
+    }));
+  };
+
+  // 折舊
+  async function showDepr(d) {
+    const byCat = new Map();
+    for (const i of d.items) byCat.set(i.cat_name, (byCat.get(i.cat_name) || 0) + i.amount);
+    $('fdOut').innerHTML = `<p>${d.run ? `<b>${pr(d.period)} 已提列</b>（${esc(d.run.run_by)}）${d.run.voucher_no ? `，傳票 <a href="#" class="fdV mono" data-no="${esc(d.run.voucher_no)}">${esc(d.run.voucher_no)}</a>` : '，傳票待開立'}` : `<b>${pr(d.period)} 試算</b>（尚未提列）`}：
+      ${d.items.length} 項、合計 ${num(d.total)} 元${byCat.size ? `（${[...byCat].map(([k, v]) => `${esc(k)} ${num(v)}`).join('、')}）` : ''}</p>
+      ${d.missing.length ? `<p class="warn">前一個月的折舊尚未提列：${esc(d.missing.join('、'))}</p>` : ''}
+      ${d.items.length ? `<div class="wrap"><table class="t"><thead><tr><th>財產編號</th><th>名稱</th><th>類別</th><th class="n">本月折舊</th>${d.run ? '' : '<th class="n">提列後累計</th><th class="n">提列後帳面價值</th>'}</tr></thead><tbody>
+        ${d.items.map((i) => `<tr><td class="mono">${esc(i.asset_no)}</td><td>${esc(i.name)}</td><td>${esc(i.cat_name)}</td><td class="n money">${num(i.amount)}</td>${d.run ? '' : `<td class="n">${num(i.acc_after)}</td><td class="n">${num(i.nbv_after)}</td>`}</tr>`).join('')}</tbody></table></div>` : ''}`;
+    $('fdOut').querySelectorAll('.fdV').forEach((x) => x.addEventListener('click', (ev) => { ev.preventDefault(); openVoucher(x.dataset.no); }));
+  }
+  $('btnFdCalc').onclick = (e) => busy(e.target, async () => showDepr(await get('fadepr', { period: $('fdPeriod').value })));
+  $('btnFdRun').onclick = (e) => busy(e.target, async () => {
+    const d = await post({ op: 'fadeprrun', period: $('fdPeriod').value });
+    toast(`已提列 ${d.cnt} 項、${num(d.total)} 元，請到「傳票開立」開立折舊傳票`);
+    await Promise.all([showDepr(await get('fadepr', { period: $('fdPeriod').value })), loadFdRuns(), loadFa()]);
+  });
+  $('btnFdCancel').onclick = (e) => { if (confirm(`取消 ${$('fdPeriod').value} 的折舊提列？`)) busy(e.target, async () => { await post({ op: 'fadeprcancel', period: $('fdPeriod').value }); toast('已取消'); $('fdOut').innerHTML = ''; await Promise.all([loadFdRuns(), loadFa()]); }); };
+  async function loadFdRuns() {
+    const rows = await get('fadeprruns');
+    $('fdRuns').innerHTML = rows.length ? `<h4 style="margin:14px 0 6px">提列紀錄</h4><div class="wrap"><table class="t"><thead><tr><th>月份</th><th class="n">項數</th><th class="n">折舊金額</th><th>傳票日</th><th>傳票</th><th>提列人</th></tr></thead><tbody>
+      ${rows.map((r) => `<tr><td>${pr(r.period)}</td><td class="n">${r.cnt}</td><td class="n money">${num(r.total)}</td><td>${rocShow(r.run_date)}</td><td class="mono">${esc(r.voucher_no || '待開立')}</td><td>${esc(r.run_by)}</td></tr>`).join('')}</tbody></table></div>` : '';
+  }
+
+  // 增減表
+  function fmHtml(d) {
+    const tot = (k) => d.rows.reduce((t, r) => t + r[k], 0);
+    const ok2 = (a, b) => (a === b ? '<span class="okv">✓</span>' : `<span class="ngv">差 ${num(a - b)}</span>`);
+    return `<h2 style="margin:4px 0">藍天產險　資產增減表　${pr(d.from)}～${pr(d.to)}</h2><div class="wrap"><table class="t"><thead>
+      <tr><th rowspan="2">類別</th><th colspan="4" class="c">成本</th><th colspan="4" class="c">累計折舊</th><th rowspan="2" class="n">期末帳面價值</th><th colspan="2" class="c">總帳（已過帳）</th></tr>
+      <tr><th class="n">期初</th><th class="n">增加</th><th class="n">處分</th><th class="n">期末</th><th class="n">期初</th><th class="n">提列</th><th class="n">處分</th><th class="n">期末</th><th class="n">資產科目</th><th class="n">累計折舊</th></tr></thead><tbody>
+      ${d.rows.map((r) => `<tr><td>${esc(r.name)}<br><small>${esc(r.asset_code)}${r.acc_code ? ` / ${esc(r.acc_code)}` : ''}</small></td><td class="n">${num(r.cost_open)}</td><td class="n">${num(r.add + r.opening_in)}${r.opening_in ? `<br><small>含期初建檔 ${num(r.opening_in)}</small>` : ''}</td>
+        <td class="n">${num(r.cost_out)}</td><td class="n money">${num(r.cost_close)}</td><td class="n">${num(r.acc_open)}</td><td class="n">${num(r.depr)}</td><td class="n">${num(r.acc_out)}</td><td class="n money">${num(r.acc_close)}</td>
+        <td class="n money">${num(r.nbv_close)}</td><td class="n">${num(r.gl_cost)} ${ok2(r.gl_cost, r.cost_close)}</td><td class="n">${num(r.gl_acc)} ${r.acc_code ? ok2(r.gl_acc, r.acc_close) : ''}</td></tr>`).join('')}
+      <tr class="tot"><td>合計</td>${['cost_open', 'add', 'cost_out', 'cost_close', 'acc_open', 'depr', 'acc_out', 'acc_close', 'nbv_close', 'gl_cost', 'gl_acc'].map((k) => `<td class="n">${num(k === 'add' ? tot('add') + tot('opening_in') : tot(k))}</td>`).join('')}</tr>
+      </tbody></table></div><p class="hint">期初建檔的資產若開帳時沒有記入總帳，資產科目會顯示差額。列印時間 ${new Date().toLocaleString('zh-TW')}</p>`;
+  }
+  $('btnFm').onclick = (e) => busy(e.target, async () => { fmData = await get('famove', { from: $('fmFrom').value, to: $('fmTo').value }); $('fmOut').innerHTML = fmHtml(fmData); });
+  $('btnFmPrint').onclick = () => (fmData ? printHtml('資產增減表', fmHtml(fmData)) : toast('請先產生報表', true));
+
+  // 盤點
+  async function loadFc() {
+    const rows = await get('facounts');
+    $('fcOut').innerHTML = rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>盤點單號</th><th>盤點日</th><th class="n">項數</th><th class="n">未填</th><th class="n">差異</th><th>狀態</th><th></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr><td class="mono">${esc(r.count_no)}</td><td>${rocShow(r.count_date)}</td><td class="n">${r.cnt}</td><td class="n">${r.todo}</td><td class="n${r.diff ? ' warn' : ''}">${r.diff}</td><td>${tag(r.status)}</td>
+        <td><button class="small fcOpen" data-id="${r.id}" data-no="${esc(r.count_no)}" data-st="${esc(r.status)}">${r.status === '盤點中' ? '登錄結果' : '查看'}</button></td></tr>`).join('')}</tbody></table></div>` : empty('尚無盤點紀錄');
+    $('fcOut').querySelectorAll('.fcOpen').forEach((b) => b.addEventListener('click', () => openCount(Number(b.dataset.id), b.dataset.no, b.dataset.st === '盤點中').catch((e) => toast(e.message, true))));
+  }
+  async function openCount(id, no, open) {
+    const items = await get('facountitems', { id });
+    const RES = ['', '相符', '短少', '位置不符', '待報廢'];
+    modal(`財產盤點　${no}`, `<div class="wrap"><table class="t"><thead><tr><th>財產編號</th><th>標籤</th><th>名稱</th><th>帳載地點／保管人</th><th>盤點結果</th><th>實際地點</th><th>說明</th>${open ? '<th></th>' : ''}</tr></thead><tbody>
+      ${items.map((x) => `<tr data-id="${x.id}"><td class="mono">${esc(x.asset_no)}</td><td class="mono">${esc(x.tag_no)}</td><td>${esc(x.name)}</td><td>${esc(x.book_location)} ${esc(x.book_custodian)}</td>
+        <td>${open ? `<select class="ciR">${RES.map((r) => `<option${r === x.result ? ' selected' : ''}>${r}</option>`).join('')}</select>` : esc(x.result)}</td>
+        <td>${open ? `<input class="ciL" value="${esc(x.actual_location)}" style="width:110px">` : esc(x.actual_location)}</td><td>${open ? `<input class="ciN" value="${esc(x.note)}" style="width:130px">` : esc(x.note)}</td>
+        ${open ? '<td><button class="small ciSave">存</button></td>' : ''}</tr>`).join('')}</tbody></table></div>
+      ${open ? `<div class="form-actions"><button type="button" id="ciAll">全部標相符（未填者）</button><button type="button" id="ciDone" class="primary">完成盤點</button></div>` : ''}
+      <p class="hint">短少、待報廢請依公司規定簽核後，到財產目錄辦理報廢；位置不符請辦理移轉。</p>`, true);
+    if (!open) return;
+    const save = (tr) => post({ op: 'facountset', id: Number(tr.dataset.id), result: tr.querySelector('.ciR').value, actual_location: tr.querySelector('.ciL').value, note: tr.querySelector('.ciN').value });
+    $('mBody').querySelectorAll('.ciSave').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await save(b.closest('tr')); toast('已儲存'); })));
+    $('ciAll').onclick = (ev) => busy(ev.target, async () => {
+      for (const tr of $('mBody').querySelectorAll('tr[data-id]')) if (!tr.querySelector('.ciR').value) { tr.querySelector('.ciR').value = '相符'; await save(tr); }
+      toast('已標相符');
+    });
+    $('ciDone').onclick = (ev) => busy(ev.target, async () => { await post({ op: 'facountfinish', id }); $('modal').classList.add('hidden'); toast('盤點完成'); await loadFc(); });
+  }
+  $('btnFcStart').onclick = (e) => { if (confirm('開始盤點？會列出所有在帳資產。')) busy(e.target, async () => { const d = await post({ op: 'facountstart' }); toast(`盤點 ${d.count_no}：${d.cnt} 項`); await loadFc(); openCount(d.id, d.count_no, true); }); };
 
   // ═════════ 登入（由產險系統選單帶 ?sso= 進入） ═════════
   async function boot() {

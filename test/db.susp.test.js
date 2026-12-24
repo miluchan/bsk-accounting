@@ -157,5 +157,5 @@ test('暫收管理整合流程', async () => {
   const cc = ok(await acct('GET', { op: 'closecheck', period: `${Number(today.slice(0, 4)) - 1911}${today.slice(5, 7)}` }));
   assert.ok(cc.items.find((x) => x.key === 'suspense'));
   const src = cc.items.find((x) => x.key === 'sources');
-  assert.match(src.detail, /暫收／銀存／票據 \d/); // 沖正後的沖銷傳票、取消沖銷……還有待開立
+  assert.match(src.detail, /暫收／銀存／票據／資產 \d/); // 沖正後的沖銷傳票、取消沖銷……還有待開立
 });
