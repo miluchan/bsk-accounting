@@ -543,6 +543,12 @@ const handlers = {
         return ok(query.op === 'notepay' ? await db.notes.listPay(a) : await db.notes.listRecv(a));
       }
       case 'notecand': return ok(await db.notes.candidates(Number(query.stmt_id)));
+      case 'gllines': {
+        const [f, t] = range(query, 732);
+        const code = txt(query.code, 10);
+        if (!code) throw new HttpError(400, '請輸入科目代號');
+        return ok(await db.glLines({ code, kw: txt(query.kw, 40), from: f, to: t }));
+      }
       case 'bankaccts': return ok(await db.bank.listAccounts());
       case 'bankledger': { const [f, t] = range(query, 366); return ok(await db.bank.ledger(txt(query.bank_code, 8), f, t)); }
       case 'stmtlist': {

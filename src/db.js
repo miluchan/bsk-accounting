@@ -709,6 +709,27 @@ async function subledger(kind, asof, cx = null) {
 
 // ═════════ 帳務查詢（帳款檔、暫收、銀存、理賠帳款） ═════════
 
+/** 科目明細：依科目＋子帳號（保單號碼等）查傳票分錄，含未過帳，期初為起日前已過帳餘額 */
+async function glLines({ code, kw, from, to }) {
+  const like = kw ? `%${kw}%` : '';
+  const [o] = await q(
+    `SELECT COALESCE(SUM(l.dr - l.cr), 0)::bigint AS b FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+      WHERE l.account_code = $1 AND v.vdate < $2 AND v.status = ANY($3) AND ($4 = '' OR l.ipolicy1 ILIKE $4)`, [code, from, POSTED, like]);
+  const rows = await q(
+    `SELECT v.voucher_no, v.vdate, v.vtype, v.vkind, v.status, l.line_no, l.ipolicy1, l.memo, l.dr, l.cr
+       FROM gl_voucher_line l JOIN gl_voucher v ON v.voucher_no = l.voucher_no
+      WHERE l.account_code = $1 AND v.vdate BETWEEN $2 AND $3 AND v.status <> '作廢' AND ($4 = '' OR l.ipolicy1 ILIKE $4)
+      ORDER BY v.vdate, v.voucher_no, l.line_no LIMIT 1000`, [code, from, to, like]);
+  const [acc] = await q('SELECT code, name, dc FROM gl_accounts WHERE code = $1', [code]);
+  if (!acc) throw new DbError(404, `查無科目 ${code}`);
+  let bal = Number(o.b);
+  return { account: trimRow(acc), opening: bal, rows: rows.map((r) => {
+    const posted = POSTED.includes(r.status.trim());
+    if (posted) bal += Number(r.dr) - Number(r.cr);
+    return { ...trimRow(r), dr: Number(r.dr), cr: Number(r.cr), vlabel: (V.VTYPES[r.vtype.trim()] || {}).label || r.vtype.trim(), posted, balance: posted ? bal : null };
+  }), closing: bal };
+}
+
 async function listLedger({ kw = '', frcvpay = '', ftype = '', limit = 200 } = {}) {
   const like = `%${kw}%`;
   const rows = await q(
@@ -2318,7 +2339,7 @@ async function financialStatements(period) {
 }
 
 module.exports = {
-  DbError, getPool, taipeiToday, periodOf, susp: S, bank: B, notes: N,
+  DbError, getPool, taipeiToday, periodOf, glLines, susp: S, bank: B, notes: N,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
   listPeriods, closePeriod, trialBalance, subledger,
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,

@@ -5,7 +5,9 @@
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
   const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', SUSPIN: '立暫收', SMATCH: '暫收沖銷', SREFUND: '溢收退款', CSETTLE: '信用卡撥款', BANKADJ: '銀存異動', REVERSAL: '沖正' };
-  const PAY = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
+  const PAY = { 1: '現金', 2: '支票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
+  /** 收費狀態：P 已收（負數為已退）、N 未收、F 待退費、X 沖銷（註銷且未收，不收不退） */
+  const rcvLabel = (r) => ({ P: Number(r.mprem_nt ?? r.mprem) < 0 ? '已退' : '已收', N: '未收', F: '待退費', X: '沖銷' }[r.frcvpay] || r.frcvpay || '');
 
   // ── 日期：畫面一律民國年 ──
   const taipei = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
@@ -1347,7 +1349,7 @@
   const SUBCOLS = {
     AR: { name: '應收保費', base: '出單日', cols: [
       ['保單號碼', (r) => r.ref, 'mono'], ['被保險人', (r) => r.nassured || ''], ['險別', (r) => r.insure_type || '', 'c'], ['出單日', (r) => r.base_date, '', rocShow],
-      ['保費', (r) => r.mprem_nt, 'n', num], ['收費', (r) => (r.frcvpay === 'P' ? '已收' : r.frcvpay === 'N' ? '未收' : '')]] },
+      ['保費', (r) => r.mprem_nt, 'n', num], ['收費', rcvLabel]] },
     AP: { name: '應付賠款', base: '結案日', cols: [
       ['賠款號碼', (r) => r.ref, 'mono'], ['受理號碼', (r) => r.iclaim || '', 'mono'], ['保單號碼', (r) => r.ipolicy1 || '', 'mono'], ['結案日', (r) => r.base_date, '', rocShow]] },
     CM: { name: '應付佣金', base: '最早出單日', cols: [
@@ -1386,6 +1388,7 @@
     const led = $('qKind').value === 'ledger';
     document.querySelectorAll('.q-ledger').forEach((x) => x.classList.toggle('hidden', !led));
     document.querySelectorAll('.q-range').forEach((x) => x.classList.toggle('hidden', led));
+    document.querySelectorAll('.q-gl').forEach((x) => x.classList.toggle('hidden', $('qKind').value !== 'gl'));
     $('qOut').innerHTML = '';
   };
   $('btnQuery').onclick = (e) => busy(e.target, async () => {
@@ -1396,9 +1399,19 @@
       $('qOut').innerHTML = rows.length ? `<p class="hint">最多顯示 200 筆，點保單號碼看全部欄位。</p><div class="wrap"><table class="t"><thead><tr><th>保單號碼</th><th>出單日</th><th>被保險人</th><th class="c">險別</th>
         <th class="n">保費</th><th>收費</th><th>收費單號</th><th>付款</th><th>立帳傳票</th><th>收入傳票</th><th>業務員</th></tr></thead><tbody>
         ${rows.map((r) => `<tr><td class="mono"><a href="#" class="lOpen" data-id="${r.id}">${esc(r.ipolicy1)}</a></td><td>${rocShow(r.dplyend)}</td><td>${esc(r.nassured)}</td>
-          <td class="c">${esc(r.insure_type)}</td><td class="n money">${num(r.mprem)}</td><td>${r.frcvpay === 'P' ? '已收' : '未收'}</td>
+          <td class="c">${esc(r.insure_type)}</td><td class="n money">${num(r.mprem)}</td><td${r.frcvpay === 'F' ? ' class="warn"' : ''}>${esc(rcvLabel(r))}</td>
           <td class="mono">${esc(r.ipay)}</td><td>${esc(PAY[r.fpay_cond] || '')}</td><td class="mono">${esc(r.iacc)}</td><td class="mono">${esc(r.ircv_acc)}</td>
           <td>${esc(r.iofficer)}${r.ibroker ? `／${esc(r.ibroker)}` : ''}</td></tr>`).join('')}</tbody></table></div>` : empty('查無資料');
+    } else if (k === 'gl') {
+      const d = await get('gllines', { ...rg, code: $('qCode').value.trim(), kw: $('qSub').value.trim() });
+      const dr = d.rows.filter((r) => r.posted).reduce((t, r) => t + r.dr, 0); const cr = d.rows.filter((r) => r.posted).reduce((t, r) => t + r.cr, 0);
+      $('qOut').innerHTML = `<div class="summary"><div class="card"><small>${esc(d.account.code)} ${esc(d.account.name)}</small><b style="font-size:15px">${esc($('qSub').value.trim() || '全部子帳號')}</b></div>
+        <div class="card"><small>期初（起日前已過帳）</small><b>${num(d.opening)}</b></div><div class="card"><small>本期借方／貸方</small><b>${num(dr)}／${num(cr)}</b></div>
+        <div class="card"><small>期末（已過帳，借正貸負）</small><b>${num(d.closing)}</b></div></div>` +
+        (d.rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>傳票日</th><th>傳票號碼</th><th>類別</th><th>狀態</th><th>子帳號</th><th>摘要</th><th class="n">借方</th><th class="n">貸方</th><th class="n">餘額</th></tr></thead><tbody>
+        ${d.rows.map((r) => `<tr${r.posted ? '' : ' class="muted"'}><td>${rocShow(r.vdate)}</td><td class="mono"><a href="#" class="glV" data-no="${esc(r.voucher_no)}">${esc(r.voucher_no)}</a></td><td>${esc(r.vlabel)}</td>
+          <td>${esc(r.status)}</td><td class="mono">${esc(r.ipolicy1)}</td><td>${esc(r.memo)}</td><td class="n">${r.dr ? num(r.dr) : ''}</td><td class="n">${r.cr ? num(r.cr) : ''}</td>
+          <td class="n money">${r.balance === null ? '<small>未過帳</small>' : num(r.balance)}</td></tr>`).join('')}</tbody></table></div><p class="hint">灰色＝未過帳（不計入餘額）；已作廢傳票不列。</p>` : empty('區間內沒有分錄'));
     } else if (k === 'suspense') {
       const rows = await get('suspense', rg);
       $('qOut').innerHTML = rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>收費單號</th><th>入帳日</th><th>來源</th><th>來源單號</th><th>繳款人</th>
@@ -1424,6 +1437,7 @@
     }
   });
   $('qOut').addEventListener('click', async (e) => {
+    if (e.target.classList.contains('glV')) { e.preventDefault(); return openVoucher(e.target.dataset.no); }
     if (!e.target.classList.contains('lOpen')) return;
     e.preventDefault();
     try {

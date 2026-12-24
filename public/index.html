@@ -450,9 +450,11 @@
     <div class="bar">
       <label>資料 <select id="qKind">
         <option value="ledger">帳款檔</option><option value="suspense">暫收保費（全部）</option>
-        <option value="bank">銀行存款明細</option><option value="claims">理賠帳款</option></select></label>
+        <option value="bank">銀行存款明細</option><option value="claims">理賠帳款</option><option value="gl">科目明細（依子帳號）</option></select></label>
+      <label class="q-gl hidden">科目 <input id="qCode" maxlength="10" value="1151" style="width:70px"></label>
+      <label class="q-gl hidden">子帳號 <input id="qSub" placeholder="保單號碼等（可部分）" style="width:170px"></label>
       <label class="q-ledger">關鍵字 <input id="qKw" placeholder="保單號碼／被保險人"></label>
-      <label class="q-ledger">收費 <select id="qRcv"><option value="">全部</option><option value="N">未收</option><option value="P">已收</option></select></label>
+      <label class="q-ledger">收費 <select id="qRcv"><option value="">全部</option><option value="N">未收</option><option value="P">已收／已退</option><option value="F">待退費</option><option value="X">沖銷</option></select></label>
       <label class="q-range hidden">日期 <input id="qFrom" class="d7" maxlength="7" inputmode="numeric"></label>
       <label class="q-range hidden">至 <input id="qTo" class="d7" maxlength="7" inputmode="numeric"></label>
       <button type="button" id="btnQuery" class="primary">查詢</button>
