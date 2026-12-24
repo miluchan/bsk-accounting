@@ -740,4 +740,12 @@ INSERT INTO gl_account_map (map_key, account_code, note) VALUES
   ('NOTE_R', '1131', '應收票據'),
   ('NOTE_P', '2101', '應付票據')
 ON CONFLICT (map_key) DO NOTHING;
+
+-- v1.13.3：帳款檔補回立帳／收費製票號碼（依傳票來源對照 gl_voucher_src；早期資料曾未寫回）
+UPDATE ao_plyedr_prem a SET iacc = s.voucher_no, dacc = COALESCE(a.dacc, v.vdate)
+  FROM gl_voucher_src s JOIN gl_voucher v ON v.voucher_no = s.voucher_no
+ WHERE s.ledger_id = a.id AND s.vtype = 'ISSUE' AND rtrim(a.iacc) = '' AND v.status <> '作廢';
+UPDATE ao_plyedr_prem a SET ircv_acc = s.voucher_no, drcv_acc = COALESCE(a.drcv_acc, v.vdate)
+  FROM gl_voucher_src s JOIN gl_voucher v ON v.voucher_no = s.voucher_no
+ WHERE s.ledger_id = a.id AND s.vtype = 'RECEIPT' AND rtrim(a.ircv_acc) = '' AND v.status <> '作廢';
 `;
