@@ -118,11 +118,21 @@ module.exports = function make({ tx, q, DbError, assertOpen, taipeiToday, roc, p
    *  mode 'acquire'：本期取得，開取得傳票；pay 'bank'（bank_code，記銀存支出）或 'contra'（contra_code）
    *  mode 'opening'：期初建檔（系統上線前已有），opening_period 起由系統提折舊，opening_acc 為該月前累計折舊；不開傳票
    */
-  async function add(p, user) {
-    return tx(async (client) => {
+  /** 資本化門檻：庶務採購參數 fa_threshold（未設定用 8 萬） */
+  async function threshold(client) {
+    const { rows: [t] } = await client.query("SELECT to_regclass('public.ao_pu_param') IS NOT NULL AS ok");
+    if (!t.ok) return THRESHOLD;
+    const { rows: [r] } = await client.query("SELECT value FROM ao_pu_param WHERE key = 'fa_threshold'");
+    return r ? n(r.value) : THRESHOLD;
+  }
+  async function add(p, user) { return tx((client) => addTx(client, p, user)); }
+  /** mode：acquire 本期取得（開 FAACQ 傳票）／opening 期初建檔／purchase 庶務採購驗收（由請款傳票入帳，不開 FAACQ） */
+  async function addTx(client, p, user) {
+    {
       const { rows: [c] } = await client.query('SELECT * FROM ao_fa_category WHERE code = $1 AND active', [p.category]);
       if (!c) throw new DbError(400, '資產類別不存在或已停用');
-      if (p.cost < THRESHOLD) throw new DbError(400, `成本 ${p.cost} 元未達資本化門檻 ${THRESHOLD} 元，請列為費用（人工傳票或其他開票）`);
+      const th = await threshold(client);
+      if (p.cost < th) throw new DbError(400, `成本 ${p.cost} 元未達資本化門檻 ${th} 元，請列為費用（人工傳票或其他開票）`);
       const life = p.life_months ?? c.life_months;
       const salvage = p.salvage ?? Math.round(p.cost * Number(c.salvage_rate));
       if (salvage < 0 || salvage >= p.cost) throw new DbError(400, '殘值需小於成本');
@@ -134,6 +144,8 @@ module.exports = function make({ tx, q, DbError, assertOpen, taipeiToday, roc, p
         if (!startPeriod || monthIdx(startPeriod) < monthIdx(p.acquire_date)) throw new DbError(400, '系統起提月份不可早於取得月份');
         openingAcc = p.opening_acc || 0;
         if (openingAcc < 0 || openingAcc > p.cost - salvage) throw new DbError(400, '期初累計折舊需在 0～（成本－殘值）之間');
+      } else if (p.mode === 'purchase') {
+        await assertOpen(client, p.acquire_date, '資產取得');
       } else {
         await assertOpen(client, p.acquire_date, '資產取得');
         if (p.pay === 'bank') {
@@ -155,8 +167,12 @@ module.exports = function make({ tx, q, DbError, assertOpen, taipeiToday, roc, p
                                   location, custodian, vendor, invoice_no, source, status, memo, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, '使用中', $17, $18) RETURNING id`,
         [no, p.tag_no, p.name, p.spec, p.category, p.acquire_date, p.cost, salvage, life, startPeriod, openingAcc,
-          p.location, p.custodian, p.vendor, p.invoice_no, p.mode === 'opening' ? '期初' : '取得', p.memo, user || '']);
-      if (p.mode !== 'opening') {
+          p.location, p.custodian, p.vendor, p.invoice_no, p.mode === 'opening' ? '期初' : p.mode === 'purchase' ? '採購' : '取得', p.memo, user || '']);
+      if (p.mode === 'purchase') {
+        await client.query('UPDATE ao_fa_asset SET recv_line_id = $2 WHERE id = $1', [a.id, p.recv_line_id || null]);
+        await client.query(`INSERT INTO ao_fa_change (asset_id, kind, change_date, amount, memo, created_by) VALUES ($1, '取得', $2, $3, $4, $5)`,
+          [a.id, p.acquire_date, p.cost, `採購驗收 ${p.ref || ''}（由請款傳票入帳）`.slice(0, 100), user || '']);
+      } else if (p.mode !== 'opening') {
         let txnId = null;
         if (p.pay === 'bank') {
           const { rows: [t] } = await client.query(
@@ -174,7 +190,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, taipeiToday, roc, p
           [a.id, p.acquire_date, p.cost, `期初建檔，起提 ${startPeriod}，期初累計折舊 ${openingAcc}`, user || '']);
       }
       return { id: Number(a.id), asset_no: no };
-    });
+    }
   }
 
   async function lock(client, id) {
@@ -222,6 +238,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, taipeiToday, roc, p
     return tx(async (client) => {
       const a = await lock(client, id);
       if (a.status.trim() === '作廢') throw new DbError(409, '已作廢');
+      if (a.source.trim() === '採購') throw new DbError(409, '這筆資產由庶務採購驗收產生，請到「庶務採購」作廢驗收單');
       const { rows: [d] } = await client.query('SELECT count(*)::int AS n FROM ao_fa_depr WHERE asset_id = $1', [id]);
       if (d.n) throw new DbError(409, '已提列折舊，不能取消；請用處分（報廢）');
       const { rows: chg } = await client.query(`SELECT * FROM ao_fa_change WHERE asset_id = $1 AND kind IN ('取得', '出售', '報廢')`, [id]);
@@ -472,7 +489,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, taipeiToday, roc, p
     const { rows: acq } = await client.query(
       `SELECT x.id, x.change_date AS vdate, x.amount, x.contra_code, x.bank_code, x.bank_txn_id, a.asset_no, a.name, c.asset_code, b.account_code AS bank_acct
          FROM ao_fa_change x JOIN ao_fa_asset a ON a.id = x.asset_id JOIN ao_fa_category c ON c.code = a.category LEFT JOIN ao_bank_accounts b ON b.bank_code = x.bank_code
-        WHERE x.kind = '取得' AND x.voucher_no IS NULL AND x.change_date BETWEEN $1 AND $2 AND ${notSrc('x', 'FAACQ')}`, [from, to]);
+        WHERE x.kind = '取得' AND a.source <> '採購' AND x.voucher_no IS NULL AND x.change_date BETWEEN $1 AND $2 AND ${notSrc('x', 'FAACQ')}`, [from, to]);
     const { rows: depr } = await client.query(
       `SELECT r.id, r.period, r.run_date AS vdate FROM ao_fa_depr_run r WHERE r.voucher_no IS NULL AND r.run_date BETWEEN $1 AND $2 AND ${notSrc('r', 'FADEPR')}`, [from, to]);
     for (const r of depr) {
@@ -549,7 +566,7 @@ module.exports = function make({ tx, q, DbError, assertOpen, taipeiToday, roc, p
   }
 
   return {
-    VTYPES, THRESHOLD, listCategories, saveCategory, list, get, add, edit, move, cancel, dispose, undispose,
+    VTYPES, THRESHOLD, threshold, addTx, listCategories, saveCategory, list, get, add, edit, move, cancel, dispose, undispose,
     deprPreview, deprRun, deprCancel, deprRuns, movement, countStart, countList, countItems, countSet, countFinish,
     pending, pendingCount, build, writeback, release, closeWarnings,
   };

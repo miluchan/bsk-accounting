@@ -861,4 +861,269 @@ CREATE TABLE IF NOT EXISTS ao_fa_count (
 CREATE INDEX IF NOT EXISTS ao_fa_count_x1 ON ao_fa_count (batch_id);
 -- 固定資產、累計折舊科目設為有子帳（由本作業產生傳票）
 UPDATE gl_accounts SET ctrl = TRUE WHERE code IN ('1302', '1303', '1304', '1305', '1306', '1312', '1313', '1314', '1315', '1316', '1401', '1402');
+
+-- ═════════ 第六階段：庶務採購（v1.15）═════════
+-- 傳票明細加部門（費用依部門入帳；其他來源空白）
+ALTER TABLE gl_voucher_line ADD COLUMN IF NOT EXISTS dept_code VARCHAR(8) NOT NULL DEFAULT '';
+INSERT INTO gl_accounts (code, name, category, dc) VALUES
+  ('2113', '應付帳款－廠商', '負債', 'C'),
+  ('2173', '代扣補充保費', '負債', 'C')
+ON CONFLICT (code) DO NOTHING;
+UPDATE gl_accounts SET fs_line = '應付款項' WHERE code IN ('2113', '2173') AND fs_line = '';
+UPDATE gl_accounts SET ctrl = TRUE WHERE code = '2113';
+
+-- 部門（依組織圖；parent_code＝上層處）
+CREATE TABLE IF NOT EXISTS ao_dept (
+  code        VARCHAR(8)  PRIMARY KEY,
+  name        VARCHAR(30) NOT NULL,
+  parent_code VARCHAR(8)  NOT NULL DEFAULT '',
+  kind        VARCHAR(4)  NOT NULL DEFAULT '部',     -- 處 / 部 / 中心 / 室
+  sort        INTEGER     NOT NULL DEFAULT 0,
+  active      BOOLEAN     NOT NULL DEFAULT true
+);
+INSERT INTO ao_dept (code, name, parent_code, kind, sort) VALUES
+  ('BOD', '董事會', '', '室', 1), ('AUD', '稽核部', 'BOD', '部', 2), ('GM', '總經理室', '', '室', 3),
+  ('RSK', '風險管理部', 'GM', '部', 4), ('CMP', '法令遵循部', 'GM', '部', 5),
+  ('S00', '營業處', 'GM', '處', 10), ('S01', '整合行銷部', 'S00', '部', 11), ('S02', '高雄服務中心', 'S00', '中心', 12),
+  ('S03', '台南服務中心', 'S00', '中心', 13), ('S04', '台中服務中心', 'S00', '中心', 14), ('S05', '新竹服務中心', 'S00', '中心', 15),
+  ('S06', '桃園服務中心', 'S00', '中心', 16), ('S07', '花東服務中心', 'S00', '中心', 17),
+  ('P00', '商品處', 'GM', '處', 20), ('P01', '理賠客服部', 'P00', '部', 21), ('P02', '核保再保部', 'P00', '部', 22),
+  ('A00', '行政處', 'GM', '處', 30), ('A01', '數位行銷部', 'A00', '部', 31), ('A02', '永續行政部', 'A00', '部', 32), ('A03', '數位創新部', 'A00', '部', 33),
+  ('F00', '財務處', 'GM', '處', 40), ('F01', '財務股務部', 'F00', '部', 41), ('F02', '精算企劃部', 'F00', '部', 42)
+ON CONFLICT (code) DO NOTHING;
+
+-- 授權人員（簽核權限）：level 1 部門主管、2 處長、3 總經理、4 董事長
+CREATE TABLE IF NOT EXISTS ao_pu_approver (
+  emp_code  VARCHAR(10) PRIMARY KEY,
+  name      VARCHAR(30) NOT NULL,
+  dept_code VARCHAR(8)  NOT NULL,
+  title     VARCHAR(20) NOT NULL DEFAULT '',
+  level     SMALLINT    NOT NULL,
+  active    BOOLEAN     NOT NULL DEFAULT true
+);
+-- 授權分權表：單據別 × 金額上限 → 核准層級（max_amount NULL＝無上限）
+CREATE TABLE IF NOT EXISTS ao_pu_auth (
+  id         BIGSERIAL   PRIMARY KEY,
+  doc_type   VARCHAR(2)  NOT NULL,     -- PR 請購 / PO 採購 / AP 請款付款
+  max_amount NUMERIC(14,0),
+  level      SMALLINT    NOT NULL
+);
+INSERT INTO ao_pu_auth (doc_type, max_amount, level)
+SELECT d, m, l FROM (VALUES ('PR', 30000, 1), ('PR', 300000, 2), ('PR', 1000000, 3), ('PR', NULL, 4),
+  ('PO', 30000, 1), ('PO', 300000, 2), ('PO', 1000000, 3), ('PO', NULL, 4),
+  ('AP', 30000, 1), ('AP', 300000, 2), ('AP', 1000000, 3), ('AP', NULL, 4)) v(d, m, l)
+WHERE NOT EXISTS (SELECT 1 FROM ao_pu_auth);
+-- 參數（可調整）
+CREATE TABLE IF NOT EXISTS ao_pu_param (
+  key   VARCHAR(20)   PRIMARY KEY,
+  value NUMERIC(14,4) NOT NULL,
+  label VARCHAR(60)   NOT NULL DEFAULT ''
+);
+INSERT INTO ao_pu_param (key, value, label) VALUES
+  ('quote_min', 50000, '採購金額達此金額需附報價（元）'),
+  ('quote_count', 3, '需附報價家數'),
+  ('fa_threshold', 80000, '固定資產資本化門檻（單價，元）'),
+  ('wht_rate', 0.10, '代扣所得稅率'),
+  ('wht_free', 2000, '單次扣繳稅額不超過此金額免扣繳（元）'),
+  ('nhi_rate', 0.0211, '二代健保補充保費費率'),
+  ('nhi_min', 20000, '補充保費單次給付門檻（元，達此金額才扣）'),
+  ('pay_days', 30, '預設付款天數（發票日起）'),
+  ('self_approve', 1, '可核准自己建立的單據（1 可、0 不可）')
+ON CONFLICT (key) DO NOTHING;
+
+-- 品項類別：費用科目；資產類別單價達門檻自動轉固定資產
+CREATE TABLE IF NOT EXISTS ao_pu_item_cat (
+  code        VARCHAR(6)  PRIMARY KEY,
+  name        VARCHAR(30) NOT NULL,
+  exp_code    VARCHAR(10) NOT NULL,             -- 費用科目（資產類未達門檻時也用這個）
+  fa_category VARCHAR(6)  NOT NULL DEFAULT '',  -- 固定資產類別（空白＝費用類）
+  active      BOOLEAN     NOT NULL DEFAULT true
+);
+INSERT INTO ao_pu_item_cat (code, name, exp_code, fa_category) VALUES
+  ('STAT', '文具用品', '6103', ''), ('PRNT', '印刷及耗材', '6103', ''), ('REPR', '修繕', '6107', ''),
+  ('MAIN', '維護及服務', '6117', ''), ('IT', '資訊服務', '6119', ''), ('RENT', '房租', '6102', ''),
+  ('POST', '郵電', '6106', ''), ('UTIL', '水電瓦斯', '6109', ''), ('FREI', '運費', '6105', ''),
+  ('TRN', '訓練', '6120', ''), ('ADV', '廣告', '6108', ''), ('MISC', '其他', '6199', ''),
+  ('COMP', '電腦設備', '6199', 'COMP'), ('OFFC', '辦公設備', '6199', 'OFFC'), ('SOFT', '電腦軟體', '6119', 'SOFT'), ('LHI', '裝修工程', '6107', 'LHI')
+ON CONFLICT (code) DO NOTHING;
+
+-- 廠商（kind 公司／個人；個人需身分證字號供扣繳申報）
+CREATE TABLE IF NOT EXISTS ao_vendor (
+  code         VARCHAR(8)   PRIMARY KEY,           -- V0001
+  name         VARCHAR(60)  NOT NULL,
+  kind         VARCHAR(2)   NOT NULL DEFAULT '公司',
+  tax_id       VARCHAR(10)  NOT NULL DEFAULT '',   -- 統編或身分證字號
+  contact      VARCHAR(30)  NOT NULL DEFAULT '',
+  phone        VARCHAR(20)  NOT NULL DEFAULT '',
+  email        VARCHAR(60)  NOT NULL DEFAULT '',
+  address      VARCHAR(100) NOT NULL DEFAULT '',
+  bank_code    VARCHAR(7)   NOT NULL DEFAULT '',   -- 受款銀行代碼
+  bank_account VARCHAR(16)  NOT NULL DEFAULT '',
+  account_name VARCHAR(60)  NOT NULL DEFAULT '',
+  pay_days     INTEGER,                            -- 空白＝參數 pay_days
+  income_type  VARCHAR(2)   NOT NULL DEFAULT '',   -- 個人預設所得類別 9A/9B/51/92
+  active       BOOLEAN      NOT NULL DEFAULT true,
+  memo         VARCHAR(100) NOT NULL DEFAULT ''
+);
+
+-- 單據共用簽核紀錄
+CREATE TABLE IF NOT EXISTS ao_pu_sign (
+  id         BIGSERIAL    PRIMARY KEY,
+  doc_type   VARCHAR(2)   NOT NULL,
+  doc_id     BIGINT       NOT NULL,
+  action     VARCHAR(4)   NOT NULL,   -- 送簽 / 核准 / 退回 / 撤回 / 作廢
+  emp_code   VARCHAR(10)  NOT NULL DEFAULT '',
+  emp_name   VARCHAR(30)  NOT NULL DEFAULT '',
+  level      SMALLINT     NOT NULL DEFAULT 0,
+  memo       VARCHAR(100) NOT NULL DEFAULT '',
+  at         TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ao_pu_sign_x1 ON ao_pu_sign (doc_type, doc_id);
+
+-- 請購
+CREATE TABLE IF NOT EXISTS ao_pr (
+  id          BIGSERIAL    PRIMARY KEY,
+  pr_no       VARCHAR(16)  NOT NULL UNIQUE,
+  dept_code   VARCHAR(8)   NOT NULL,
+  requester   VARCHAR(30)  NOT NULL DEFAULT '',
+  req_date    DATE         NOT NULL,
+  need_date   DATE,
+  purpose     VARCHAR(100) NOT NULL DEFAULT '',
+  amount      NUMERIC(14,0) NOT NULL DEFAULT 0,
+  status      VARCHAR(4)   NOT NULL DEFAULT '草稿',   -- 草稿 / 簽核中 / 已核准 / 退回 / 已轉採購 / 作廢
+  need_level  SMALLINT     NOT NULL DEFAULT 0,
+  created_by  VARCHAR(10)  NOT NULL DEFAULT '',
+  created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ao_pr_line (
+  id        BIGSERIAL     PRIMARY KEY,
+  pr_id     BIGINT        NOT NULL,
+  line_no   INTEGER       NOT NULL,
+  item_cat  VARCHAR(6)    NOT NULL,
+  item_name VARCHAR(60)   NOT NULL,
+  spec      VARCHAR(100)  NOT NULL DEFAULT '',
+  qty       NUMERIC(10,2) NOT NULL,
+  unit      VARCHAR(6)    NOT NULL DEFAULT '',
+  price     NUMERIC(14,0) NOT NULL DEFAULT 0,     -- 預估單價（含稅）
+  amount    NUMERIC(14,0) NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ao_pr_line_x1 ON ao_pr_line (pr_id);
+
+-- 採購
+CREATE TABLE IF NOT EXISTS ao_po (
+  id          BIGSERIAL    PRIMARY KEY,
+  po_no       VARCHAR(16)  NOT NULL UNIQUE,
+  pr_id       BIGINT,
+  dept_code   VARCHAR(8)   NOT NULL,
+  vendor_code VARCHAR(8)   NOT NULL,
+  po_date     DATE         NOT NULL,
+  deliver_date DATE,
+  amount      NUMERIC(14,0) NOT NULL DEFAULT 0,  -- 含稅
+  quote_reason VARCHAR(100) NOT NULL DEFAULT '',  -- 報價不足家數的說明（獨家、續約…）
+  memo        VARCHAR(100) NOT NULL DEFAULT '',
+  status      VARCHAR(4)   NOT NULL DEFAULT '草稿',   -- 草稿 / 簽核中 / 已核准 / 退回 / 部分驗收 / 已驗收 / 結案 / 作廢
+  need_level  SMALLINT     NOT NULL DEFAULT 0,
+  created_by  VARCHAR(10)  NOT NULL DEFAULT '',
+  created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ao_po_line (
+  id         BIGSERIAL     PRIMARY KEY,
+  po_id      BIGINT        NOT NULL,
+  pr_line_id BIGINT,
+  line_no    INTEGER       NOT NULL,
+  item_cat   VARCHAR(6)    NOT NULL,
+  item_name  VARCHAR(60)   NOT NULL,
+  spec       VARCHAR(100)  NOT NULL DEFAULT '',
+  qty        NUMERIC(10,2) NOT NULL,
+  unit       VARCHAR(6)    NOT NULL DEFAULT '',
+  price      NUMERIC(14,0) NOT NULL,
+  amount     NUMERIC(14,0) NOT NULL,
+  recv_qty   NUMERIC(10,2) NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ao_po_line_x1 ON ao_po_line (po_id);
+CREATE TABLE IF NOT EXISTS ao_po_quote (
+  id          BIGSERIAL    PRIMARY KEY,
+  po_id       BIGINT       NOT NULL,
+  vendor_name VARCHAR(60)  NOT NULL,
+  amount      NUMERIC(14,0) NOT NULL,
+  quote_date  DATE,
+  selected    BOOLEAN      NOT NULL DEFAULT false,
+  memo        VARCHAR(100) NOT NULL DEFAULT ''
+);
+
+-- 驗收
+CREATE TABLE IF NOT EXISTS ao_po_recv (
+  id         BIGSERIAL    PRIMARY KEY,
+  recv_no    VARCHAR(16)  NOT NULL UNIQUE,
+  po_id      BIGINT       NOT NULL,
+  recv_date  DATE         NOT NULL,
+  receiver   VARCHAR(30)  NOT NULL DEFAULT '',
+  memo       VARCHAR(100) NOT NULL DEFAULT '',
+  status     VARCHAR(4)   NOT NULL DEFAULT '有效',   -- 有效 / 作廢
+  created_by VARCHAR(10)  NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ao_po_recv_line (
+  id         BIGSERIAL     PRIMARY KEY,
+  recv_id    BIGINT        NOT NULL,
+  po_line_id BIGINT        NOT NULL,
+  qty        NUMERIC(10,2) NOT NULL,
+  amount     NUMERIC(14,0) NOT NULL,
+  location   VARCHAR(40)   NOT NULL DEFAULT '',
+  custodian  VARCHAR(30)   NOT NULL DEFAULT '',
+  fa_ids     BIGINT[]      NOT NULL DEFAULT '{}',   -- 自動建立的固定資產
+  ap_line_id BIGINT                                -- 已請款
+);
+CREATE INDEX IF NOT EXISTS ao_po_recv_line_x1 ON ao_po_recv_line (recv_id);
+
+-- 請款（應付帳款）
+CREATE TABLE IF NOT EXISTS ao_ap (
+  id          BIGSERIAL    PRIMARY KEY,
+  ap_no       VARCHAR(16)  NOT NULL UNIQUE,
+  vendor_code VARCHAR(8)   NOT NULL,
+  dept_code   VARCHAR(8)   NOT NULL,
+  ap_date     DATE         NOT NULL,            -- 立帳日（傳票日）
+  inv_no      VARCHAR(20)  NOT NULL DEFAULT '', -- 發票／收據號碼
+  inv_date    DATE,
+  due_date    DATE         NOT NULL,
+  amount      NUMERIC(14,0) NOT NULL DEFAULT 0, -- 含稅總額
+  income_type VARCHAR(2)   NOT NULL DEFAULT '', -- 個人：9A 執行業務 / 9B 稿費 / 51 租金 / 92 其他
+  wht         NUMERIC(14,0) NOT NULL DEFAULT 0,
+  nhi         NUMERIC(14,0) NOT NULL DEFAULT 0,
+  net         NUMERIC(14,0) NOT NULL DEFAULT 0,
+  memo        VARCHAR(100) NOT NULL DEFAULT '',
+  status      VARCHAR(4)   NOT NULL DEFAULT '草稿',  -- 草稿 / 簽核中 / 已核准 / 退回 / 已付款 / 作廢
+  need_level  SMALLINT     NOT NULL DEFAULT 0,
+  voucher_no  VARCHAR(16),
+  pay_id      BIGINT,
+  created_by  VARCHAR(10)  NOT NULL DEFAULT '',
+  created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ao_ap_line (
+  id           BIGSERIAL     PRIMARY KEY,
+  ap_id        BIGINT        NOT NULL,
+  line_no      INTEGER       NOT NULL,
+  recv_line_id BIGINT,
+  item_cat     VARCHAR(6)    NOT NULL,
+  description  VARCHAR(100)  NOT NULL DEFAULT '',
+  dept_code    VARCHAR(8)    NOT NULL,
+  account_code VARCHAR(10)   NOT NULL,       -- 費用科目或固定資產科目
+  amount       NUMERIC(14,0) NOT NULL,
+  fa_ids       BIGINT[]      NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS ao_ap_line_x1 ON ao_ap_line (ap_id);
+
+-- 付款（批次；每家廠商一筆銀存支出）
+CREATE TABLE IF NOT EXISTS ao_ap_pay (
+  id         BIGSERIAL    PRIMARY KEY,
+  pay_no     VARCHAR(16)  NOT NULL UNIQUE,
+  pay_date   DATE         NOT NULL,
+  bank_code  VARCHAR(8)   NOT NULL,
+  amount     NUMERIC(14,0) NOT NULL,       -- 實付合計
+  status     VARCHAR(4)   NOT NULL DEFAULT '有效',
+  voucher_no VARCHAR(16),
+  created_by VARCHAR(10)  NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+ALTER TABLE ao_fa_asset ADD COLUMN IF NOT EXISTS recv_line_id BIGINT;
 `;

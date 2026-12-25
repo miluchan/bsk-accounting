@@ -4,7 +4,7 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('zh-TW'));
   const nz = (n) => (Number(n) ? num(n) : '');
-  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', SUSPIN: '立暫收', SMATCH: '暫收沖銷', SREFUND: '溢收退款', CSETTLE: '信用卡撥款', BANKADJ: '銀存異動', REVERSAL: '沖正' };
+  const VTYPE = { ISSUE: '出單立帳', RECEIPT: '收費沖銷', CLAIM: '理賠結案', PAYMENT: '理賠付款', COMMIT: '佣金立帳', CPAY: '佣金付款', REFUND: '退保費', RESERVE: '準備金提存', VAT: '營業稅', VATPAY: '繳納營業稅', RI: '再保分出', RISET: '再保帳單結算', MANUAL: '人工傳票', OPEN: '開帳', SUSPIN: '立暫收', SMATCH: '暫收沖銷', SREFUND: '溢收退款', CSETTLE: '信用卡撥款', BANKADJ: '銀存異動', NRCLR: '應收票據兌現', NRBNC: '退票', NPCLR: '應付票據兌現', NPISSUE: '開票', FAACQ: '資產取得', FADEPR: '提列折舊', FADISP: '資產處分', APBILL: '應付立帳', APPAY: '廠商付款', REVERSAL: '沖正' };
   const PAY = { 1: '現金', 2: '支票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
   /** 收費狀態：P 已收（負數為已退）、N 未收、F 待退費、X 沖銷（註銷且未收，不收不退） */
   const rcvLabel = (r) => ({ P: Number(r.mprem_nt ?? r.mprem) < 0 ? '已退' : '已收', N: '未收', F: '待退費', X: '沖銷' }[r.frcvpay] || r.frcvpay || '');
@@ -63,6 +63,7 @@
     if (b.dataset.tab === 'bank' && !b.dataset.loaded) { b.dataset.loaded = '1'; initBank(); }
     if (b.dataset.tab === 'notes' && !b.dataset.loaded) { b.dataset.loaded = '1'; initNotes(); }
     if (b.dataset.tab === 'fa' && !b.dataset.loaded) { b.dataset.loaded = '1'; initFa(); }
+    if (b.dataset.tab === 'pu' && !b.dataset.loaded) { b.dataset.loaded = '1'; initPu(); }
     if (b.dataset.tab === 'ri' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiMaster(); }
     if (b.dataset.tab === 'ristmt' && !b.dataset.loaded) { b.dataset.loaded = '1'; loadRiStmts(); }
     if (b.dataset.tab === 'manual' && !b.dataset.loaded) { b.dataset.loaded = '1'; initManual(); }
@@ -81,7 +82,7 @@
     const cr = lines.reduce((t, l) => t + Number(l.cr), 0);
     return `<div class="wrap"><table class="t"><thead><tr><th class="c">#</th><th>科目</th><th class="n">借方</th><th class="n">貸方</th><th>子帳號</th><th>摘要</th></tr></thead><tbody>
       ${lines.map((l) => `<tr><td class="c">${l.line_no}</td><td>${esc(l.account_code)} ${esc(l.account_name || '')}</td>
-        <td class="n money">${nz(l.dr)}</td><td class="n money">${nz(l.cr)}</td><td class="mono">${esc(l.ipolicy1 || '')}</td><td>${esc(l.memo)}</td></tr>`).join('')}
+        <td class="n money">${nz(l.dr)}</td><td class="n money">${nz(l.cr)}</td><td class="mono">${esc(l.ipolicy1 || '')}${l.dept_code ? `<br><small>部門 ${esc(l.dept_code)}</small>` : ''}</td><td>${esc(l.memo)}</td></tr>`).join('')}
       </tbody><tfoot><tr><td></td><td>合計</td><td class="n">${num(dr)}</td><td class="n">${num(cr)}</td><td colspan="2">${dr === cr ? '<span class="ok">借貸平衡</span>' : '<span class="bad">不平衡</span>'}</td></tr></tfoot></table></div>`;
   }
 
@@ -2323,6 +2324,510 @@
     $('ciDone').onclick = (ev) => busy(ev.target, async () => { await post({ op: 'facountfinish', id }); $('modal').classList.add('hidden'); toast('盤點完成'); await loadFc(); });
   }
   $('btnFcStart').onclick = (e) => { if (confirm('開始盤點？會列出所有在帳資產。')) busy(e.target, async () => { const d = await post({ op: 'facountstart' }); toast(`盤點 ${d.count_no}：${d.cnt} 項`); await loadFc(); openCount(d.id, d.count_no, true); }); };
+
+  // ═════════ 庶務採購 ═════════
+  let puM = null; let puVen = []; let puView = 'inbox';
+  const DT = { PR: '請購單', PO: '採購單', AP: '請款單' };
+  const lvl = (k) => (puM && puM.levels[k]) || `層級 ${k}`;
+  const deptName = (c) => { const d = puM && puM.depts.find((x) => x.code === c); return d ? d.name : c; };
+  const deptOpts = (sel) => puM.depts.filter((d) => d.active).map((d) => `<option value="${esc(d.code)}"${d.code === sel ? ' selected' : ''}>${d.parent_code && d.kind !== '處' ? '　' : ''}${esc(d.name)}（${esc(d.code)}）</option>`).join('');
+  const catOpts = (sel) => puM.cats.filter((c) => c.active || c.code === sel).map((c) => `<option value="${esc(c.code)}"${c.code === sel ? ' selected' : ''}>${esc(c.name)}${c.fa_category ? '（資產）' : ''}</option>`).join('');
+  const venOpts = (sel) => `<option value="">— 選廠商 —</option>${puVen.filter((v) => v.active || v.code === sel).map((v) => `<option value="${esc(v.code)}"${v.code === sel ? ' selected' : ''}>${esc(v.code)} ${esc(v.name)}${v.kind === '個人' ? '（個人）' : ''}</option>`).join('')}`;
+  const incOpts = (sel) => `<option value="">（不扣繳）</option>${Object.entries(puM.income).map(([k, v]) => `<option value="${k}"${k === sel ? ' selected' : ''}>${k} ${esc(v)}</option>`).join('')}`;
+  const rd = (v) => String(v || '').replace(/,/g, '');
+  async function loadPuMaster() {
+    [puM, puVen] = await Promise.all([get('pu_master'), get('pu_vendors', { all: '1' })]);
+    $('puMe').textContent = puM.me ? `您的核准權限：${lvl(puM.me.level)}（${deptName(puM.me.dept_code)}）` : '您不在授權人員名單（可建立單據，不能核准）';
+  }
+  function initPu() {
+    get('bankaccts').then((a) => { if (!nbAccts.length) nbAccts = a.filter((x) => x.active); }).catch(() => {});
+    loadPuMaster().then(() => showPu('inbox')).catch((e) => toast(e.message, true));
+  }
+  document.querySelectorAll('#puNav button').forEach((b) => b.addEventListener('click', () => showPu(b.dataset.v)));
+  async function showPu(v) {
+    puView = v;
+    document.querySelectorAll('#puNav button').forEach((x) => x.classList.toggle('on', x.dataset.v === v));
+    try { await ({ inbox: puInbox, pr: puPRs, po: puPOs, recv: puRecvs, ap: puAPs, pay: puPays, rpt: puRpt, vendor: puVendors, master: puMaster })[v](); } catch (e) { toast(e.message, true); }
+  }
+  const refreshPu = () => showPu(puView);
+  async function refreshInboxN() { try { const n = (await get('pu_inbox')).length; $('puInboxN').textContent = n ? `(${n})` : ''; } catch (e) { /* 略 */ } }
+
+  /** 簽核紀錄 */
+  const signHtml = (list) => (list && list.length ? `<h4>簽核紀錄</h4><div class="wrap"><table class="t"><thead><tr><th>時間</th><th>動作</th><th>人員</th><th>層級</th><th>說明</th></tr></thead><tbody>
+    ${list.map((x) => `<tr><td>${esc(String(x.at).slice(0, 16).replace('T', ' '))}</td><td>${esc(x.action)}</td><td>${esc(x.emp_code)} ${esc(x.emp_name)}</td><td>${x.level ? esc(lvl(x.level)) : ''}</td><td>${esc(x.memo)}</td></tr>`).join('')}</tbody></table></div>` : '');
+  /** 簽核按鈕（簽核中：核准、退回、撤回） */
+  function signBtns(dt, d) {
+    if (d.status !== '簽核中') return '';
+    return `${puM.me ? '<button type="button" class="primary sgA">核准</button><button type="button" class="danger sgR">退回</button>' : ''}<button type="button" class="sgC">撤回</button>`;
+  }
+  function bindSign(dt, id, reopen) {
+    const after = async (msg) => { toast(msg); await reopen(); refreshPu(); refreshInboxN(); };
+    const b = (cls, fn) => { const x = $('mBody').querySelector(cls); if (x) x.onclick = (ev) => busy(ev.target, fn); };
+    b('.sgA', async () => { await post({ op: 'pu_approve', doc_type: dt, id }); await after('已核准'); });
+    b('.sgR', async () => { const m = prompt('退回原因：'); if (!m) return; await post({ op: 'pu_reject', doc_type: dt, id, memo: m }); await after('已退回'); });
+    b('.sgC', async () => { await post({ op: 'pu_recall', doc_type: dt, id }); await after('已撤回，可修改後重新送簽'); });
+    b('.sgV', async () => { const r = prompt(`作廢${DT[dt]}，請輸入原因：`); if (!r) return; await post({ op: 'pu_void', doc_type: dt, id, reason: r }); $('modal').classList.add('hidden'); toast('已作廢'); refreshPu(); refreshInboxN(); });
+  }
+  /** 存檔後的訊息 */
+  const saveMsg = (d) => (d.approved ? `已核准（${lvl(d.need_level)}）` : d.need_level ? `已送簽，需 ${lvl(d.need_level)}核准${d.approve_note ? `；您無法直接核准：${d.approve_note}` : ''}` : '已存檔');
+
+  // ── 待我簽核 ──
+  async function puInbox() {
+    const rows = await get('pu_inbox');
+    $('puInboxN').textContent = rows.length ? `(${rows.length})` : '';
+    $('puView').innerHTML = `<h3 class="sec">待我簽核</h3>${rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>單據</th><th>號碼</th><th>日期</th><th>部門</th><th>廠商</th><th>說明</th><th class="n">金額</th><th>需核准</th><th></th></tr></thead><tbody>
+      ${rows.map((r, i) => `<tr><td>${esc(r.label)}</td><td class="mono">${esc(r.no)}</td><td>${rocShow(r.day)}</td><td>${esc(r.dept_name)}</td><td>${esc(r.vendor_name)}</td><td>${esc(r.purpose)}</td>
+        <td class="n money">${num(r.amount)}</td><td>${esc(lvl(r.need_level))}</td><td><button class="small primary ibGo" data-i="${i}">開啟</button></td></tr>`).join('')}</tbody></table></div>` : empty(puM.me ? '目前沒有待您簽核的單據' : '您不在授權人員名單，沒有可簽核的單據')}`;
+    $('puView').querySelectorAll('.ibGo').forEach((b) => b.addEventListener('click', () => { const r = rows[Number(b.dataset.i)]; ({ PR: openPR, PO: openPO, AP: openAP })[r.doc_type](r.id).catch((e) => toast(e.message, true)); }));
+  }
+
+  // ── 品項明細編輯（請購、採購） ──
+  function itemEditor(lines, ro) {
+    const tr = (l) => `<tr data-pr="${l.pr_line_id || ''}"><td><select class="ilC">${catOpts(l.item_cat)}</select></td><td><input class="ilN" maxlength="60" value="${esc(l.item_name || '')}"></td>
+      <td><input class="ilS" maxlength="100" value="${esc(l.spec || '')}"></td><td><input class="ilQ" inputmode="decimal" style="text-align:right" value="${l.qty ?? 1}"></td>
+      <td><input class="ilU" maxlength="6" style="width:50px" value="${esc(l.unit || '')}"></td><td><input class="ilP" inputmode="numeric" style="text-align:right" value="${l.price ?? ''}"></td>
+      <td class="n ilA">${num(Math.round(Number(l.qty || 0) * Number(l.price || 0)))}</td><td><button type="button" class="small ilDel">刪</button></td></tr>`;
+    if (ro) {
+      return `<div class="wrap"><table class="t"><thead><tr><th>#</th><th>類別</th><th>品名</th><th>規格</th><th class="n">數量</th><th>單位</th><th class="n">單價</th><th class="n">金額</th>${ro === 'po' ? '<th class="n">已驗收</th>' : ''}</tr></thead><tbody>
+        ${lines.map((l) => `<tr><td>${l.line_no}</td><td>${esc(l.cat_name || l.item_cat)}</td><td>${esc(l.item_name)}</td><td>${esc(l.spec)}</td><td class="n">${num(l.qty)}</td><td>${esc(l.unit)}</td>
+          <td class="n">${num(l.price)}</td><td class="n money">${num(l.amount)}</td>${ro === 'po' ? `<td class="n">${num(l.recv_qty)}</td>` : ''}</tr>`).join('')}</tbody></table></div>`;
+    }
+    return `<div class="wrap"><table class="t ed"><thead><tr><th>類別</th><th>品名</th><th>規格</th><th style="width:70px">數量</th><th>單位</th><th style="width:100px">單價（含稅）</th><th class="n">金額</th><th></th></tr></thead>
+      <tbody id="ilBody">${(lines.length ? lines : [{}]).map(tr).join('')}</tbody></table></div>
+      <div class="bar"><button type="button" id="ilAdd" class="small">加一列</button><span class="puTotal" id="ilTot" style="margin-left:auto"></span></div>`;
+  }
+  function bindItemEditor() {
+    const body = $('ilBody');
+    const recalc = () => {
+      let tot = 0;
+      body.querySelectorAll('tr').forEach((tr) => { const a = Math.round(Number(rd(tr.querySelector('.ilQ').value)) * Number(rd(tr.querySelector('.ilP').value))) || 0; tr.querySelector('.ilA').textContent = num(a); tot += a; });
+      $('ilTot').textContent = `合計 ${num(tot)} 元`;
+    };
+    body.addEventListener('input', recalc);
+    body.addEventListener('click', (e) => { if (e.target.classList.contains('ilDel')) { e.target.closest('tr').remove(); recalc(); } });
+    $('ilAdd').onclick = () => { const tmp = document.createElement('tbody'); tmp.innerHTML = itemEditor([{}]).match(/<tbody id="ilBody">([\s\S]*?)<\/tbody>/)[1]; body.appendChild(tmp.firstElementChild); recalc(); };
+    recalc();
+  }
+  const readItems = () => [...$('ilBody').querySelectorAll('tr')].map((tr) => ({ pr_line_id: tr.dataset.pr || null, item_cat: tr.querySelector('.ilC').value, item_name: tr.querySelector('.ilN').value,
+    spec: tr.querySelector('.ilS').value, qty: rd(tr.querySelector('.ilQ').value), unit: tr.querySelector('.ilU').value, price: rd(tr.querySelector('.ilP').value) })).filter((l) => l.item_name.trim() || Number(l.price));
+  const saveBtns = (id) => `<div class="form-actions"><button type="button" class="${id}" data-m="save">存檔（草稿）</button><button type="button" class="${id}" data-m="submit">存檔並送簽</button>
+    ${puM.me ? `<button type="button" class="primary ${id}" data-m="approve">存檔、送簽並核准</button>` : ''}</div>`;
+
+  // ── 請購 ──
+  async function puPRs() {
+    $('puView').innerHTML = `<h3 class="sec">請購單 <small class="hint">請購核准後轉採購單；同一位操作者可連續完成</small></h3>
+      <div class="bar"><label>狀態 <select id="prSt"><option value="">全部</option><option>草稿</option><option>簽核中</option><option>已核准</option><option>退回</option><option>已轉採購</option><option>作廢</option></select></label>
+      <label>部門 <select id="prDept"><option value="">全部</option>${deptOpts('')}</select></label><label>關鍵字 <input id="prKw" style="width:140px"></label>
+      <button type="button" id="btnPrQ">查詢</button><button type="button" id="btnPrNew" class="primary">新增請購…</button></div><div id="prOut"></div>`;
+    const load = async () => {
+      const rows = await get('pu_prs', { status: $('prSt').value, dept: $('prDept').value, kw: $('prKw').value.trim() });
+      $('prOut').innerHTML = rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>請購單號</th><th>請購日</th><th>部門</th><th>請購人</th><th>用途</th><th class="n">金額</th><th>狀態</th><th>採購單</th><th></th></tr></thead><tbody>
+        ${rows.map((r) => `<tr${r.status === '作廢' ? ' class="muted"' : ''}><td class="mono">${esc(r.pr_no)}</td><td>${rocShow(r.req_date)}</td><td>${esc(r.dept_name)}</td><td>${esc(r.requester)}</td><td>${esc(r.purpose)}</td>
+          <td class="n money">${num(r.amount)}</td><td>${tag(r.status)}</td><td class="mono">${esc(r.po_no || '')}</td><td><button class="small prGo" data-id="${r.id}">開啟</button></td></tr>`).join('')}</tbody></table></div>` : empty('查無請購單');
+      $('prOut').querySelectorAll('.prGo').forEach((b) => b.addEventListener('click', () => openPR(Number(b.dataset.id)).catch((e) => toast(e.message, true))));
+    };
+    $('btnPrQ').onclick = (e) => busy(e.target, load);
+    $('prSt').onchange = $('prDept').onchange = () => load().catch((e) => toast(e.message, true));
+    $('btnPrNew').onclick = () => prForm(null);
+    await load();
+  }
+  function prForm(d) {
+    modal(d ? `修改請購單　${d.pr_no}` : '新增請購單', `<div class="form">
+      <label class="r" for="prfDept">請購部門</label><select id="prfDept">${deptOpts(d ? d.dept_code : (puM.me && puM.me.dept_code) || '')}</select>
+      <label class="r" for="prfReq">請購人</label><input id="prfReq" maxlength="30" value="${esc(d ? d.requester : (me && me.name) || '')}">
+      <label class="r" for="prfDate">請購日</label><input id="prfDate" class="d7" maxlength="7" value="${roc(d ? d.req_date : today)}">
+      <label class="r" for="prfNeed">需用日</label><input id="prfNeed" class="d7" maxlength="7" value="${d && d.need_date ? roc(d.need_date) : ''}">
+      <label class="r" for="prfPur">用途</label><input id="prfPur" maxlength="100" value="${esc(d ? d.purpose : '')}"></div>
+      <h4>品項</h4>${itemEditor(d ? d.lines : [], false)}
+      <p class="hint">單價請填含稅金額（進項稅額不能扣抵）。資產類品項單價達 ${num((puM.params.find((p) => p.key === 'fa_threshold') || {}).value)} 元，驗收時會自動建財產卡片。</p>${saveBtns('prSave')}`, true);
+    bindItemEditor();
+    $('mBody').querySelectorAll('.prSave').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
+      const r = await post({ op: 'pu_pr', id: d ? d.id : null, dept_code: $('prfDept').value, requester: $('prfReq').value, req_date: $('prfDate').value, need_date: $('prfNeed').value,
+        purpose: $('prfPur').value, lines: readItems(), submit: b.dataset.m !== 'save', approve: b.dataset.m === 'approve' });
+      toast(`${r.pr_no}：${saveMsg(r)}`); await openPR(r.id); refreshPu(); refreshInboxN();
+    })));
+  }
+  async function openPR(id) {
+    const d = await get('pu_pr', { id });
+    if (['草稿', '退回'].includes(d.status)) {
+      prForm(d);
+      $('mBody').insertAdjacentHTML('beforeend', `${d.status === '退回' ? '<p class="warn">已退回，請依簽核意見修改後重新送簽。</p>' : ''}<div class="sp-actions"><button type="button" class="danger sgV">作廢</button></div>${signHtml(d.signs)}`);
+      bindSign('PR', id, () => openPR(id));
+      return;
+    }
+    modal(`請購單　${d.pr_no}`, `<div class="kv"><div><span>狀態</span>${tag(d.status)}</div><div><span>部門</span>${esc(d.dept_name)}</div><div><span>請購人</span>${esc(d.requester)}</div>
+      <div><span>請購日</span>${rocShow(d.req_date)}</div><div><span>需用日</span>${rocShow(d.need_date)}</div><div><span>金額</span><b>${num(d.amount)}</b>${d.need_level ? `（需${esc(lvl(d.need_level))}）` : ''}</div>
+      <div style="grid-column:1/-1"><span>用途</span>${esc(d.purpose)}</div>${d.pos.length ? `<div style="grid-column:1/-1"><span>採購單</span>${d.pos.map((p) => `<a href="#" class="prPo mono" data-id="${p.id}">${esc(p.po_no)}</a>（${esc(p.status)}）`).join('、')}</div>` : ''}</div>
+      ${itemEditor(d.lines, 'pr')}
+      <div class="sp-actions">${signBtns('PR', d)}${d.status === '已核准' ? `<label>廠商 <select id="prVen">${venOpts('')}</select></label><button type="button" class="primary" id="prToPo">轉採購單</button>
+        <button type="button" class="danger sgV">作廢</button>` : ''}</div>${signHtml(d.signs)}`, true);
+    bindSign('PR', id, () => openPR(id));
+    $('mBody').querySelectorAll('.prPo').forEach((x) => x.addEventListener('click', (ev) => { ev.preventDefault(); openPO(Number(x.dataset.id)); }));
+    if ($('prToPo')) $('prToPo').onclick = (ev) => busy(ev.target, async () => { const r = await post({ op: 'pu_po_from_pr', pr_id: id, vendor_code: $('prVen').value }); toast(`已建立採購單 ${r.po_no}（草稿），請確認單價與報價後送簽`); await openPO(r.id); refreshPu(); });
+  }
+
+  // ── 採購 ──
+  async function puPOs() {
+    $('puView').innerHTML = `<h3 class="sec">採購單 <small class="hint">由已核准的請購單轉入；達報價門檻需附報價</small></h3>
+      <div class="bar"><label>狀態 <select id="poSt"><option value="">全部</option><option>草稿</option><option>簽核中</option><option>已核准</option><option>退回</option><option>待驗收</option><option>部分驗收</option><option>已驗收</option><option>結案</option><option>作廢</option></select></label>
+      <label>廠商 <select id="poVen">${venOpts('').replace('— 選廠商 —', '全部')}</select></label><label>關鍵字 <input id="poKw" style="width:140px"></label><button type="button" id="btnPoQ">查詢</button></div><div id="poOut"></div>`;
+    const load = async () => {
+      const rows = await get('pu_pos', { status: $('poSt').value, vendor: $('poVen').value, kw: $('poKw').value.trim() });
+      $('poOut').innerHTML = rows.length ? poTable(rows) : empty('查無採購單');
+      $('poOut').querySelectorAll('.poGo').forEach((b) => b.addEventListener('click', () => openPO(Number(b.dataset.id)).catch((e) => toast(e.message, true))));
+    };
+    $('btnPoQ').onclick = (e) => busy(e.target, load);
+    $('poSt').onchange = $('poVen').onchange = () => load().catch((e) => toast(e.message, true));
+    await load();
+  }
+  const poTable = (rows, btn = '開啟') => `<div class="wrap"><table class="t"><thead><tr><th>採購單號</th><th>採購日</th><th>部門</th><th>廠商</th><th>請購單</th><th class="n">金額</th><th>狀態</th><th></th></tr></thead><tbody>
+    ${rows.map((r) => `<tr${r.status === '作廢' ? ' class="muted"' : ''}><td class="mono">${esc(r.po_no)}</td><td>${rocShow(r.po_date)}</td><td>${esc(r.dept_name)}</td><td>${esc(r.vendor_name)}</td><td class="mono">${esc(r.pr_no || '')}</td>
+      <td class="n money">${num(r.amount)}</td><td>${tag(r.status)}</td><td><button class="small poGo" data-id="${r.id}">${btn}</button></td></tr>`).join('')}</tbody></table></div>`;
+  async function openPO(id) {
+    const d = await get('pu_po', { id });
+    const qmin = (puM.params.find((p) => p.key === 'quote_min') || {}).value; const qcnt = (puM.params.find((p) => p.key === 'quote_count') || {}).value;
+    if (['草稿', '退回'].includes(d.status)) {
+      const qs = d.quotes.length ? d.quotes : [{ vendor_name: d.vendor_name, amount: d.amount, selected: true }];
+      const qtr = (x, i) => `<tr><td><input class="qN" maxlength="60" value="${esc(x.vendor_name || '')}"></td><td><input class="qA" inputmode="numeric" style="text-align:right" value="${x.amount ?? ''}"></td>
+        <td><input class="qD d7" maxlength="7" value="${x.quote_date ? roc(x.quote_date) : ''}"></td><td class="c"><input type="radio" name="qSel" class="qS" value="${i}"${x.selected ? ' checked' : ''}></td><td><input class="qM" maxlength="100" value="${esc(x.memo || '')}"></td></tr>`;
+      modal(`採購單　${d.po_no}`, `${d.status === '退回' ? '<p class="warn">已退回，請依簽核意見修改後重新送簽。</p>' : ''}<div class="form">
+        <label class="r">請購單</label><div class="mono">${esc(d.pr_no || '')}　${esc(d.dept_name)}</div>
+        <label class="r" for="pofVen">廠商</label><select id="pofVen">${venOpts(d.vendor_code)}</select>
+        <label class="r" for="pofDate">採購日</label><input id="pofDate" class="d7" maxlength="7" value="${roc(d.po_date)}">
+        <label class="r" for="pofDel">交貨日</label><input id="pofDel" class="d7" maxlength="7" value="${d.deliver_date ? roc(d.deliver_date) : ''}">
+        <label class="r" for="pofMemo">備註</label><input id="pofMemo" maxlength="100" value="${esc(d.memo)}"></div>
+        <h4>品項</h4>${itemEditor(d.lines, false)}
+        <h4>報價 <small class="hint">採購金額達 ${num(qmin)} 元需附 ${num(qcnt)} 家報價並勾選得標；不足請填說明</small></h4>
+        <div class="wrap"><table class="t ed"><thead><tr><th>報價廠商</th><th>金額</th><th>報價日</th><th>得標</th><th>說明</th></tr></thead><tbody id="qBody">${[...qs, {}, {}].slice(0, Math.max(qs.length, Number(qcnt) || 3)).map(qtr).join('')}</tbody></table></div>
+        <div class="bar"><button type="button" class="small" id="qAdd">加一家</button><label>報價不足說明 <input id="pofQr" maxlength="100" style="width:280px" value="${esc(d.quote_reason)}" placeholder="例：原廠獨家、延續合約"></label></div>
+        ${saveBtns('poSave')}<div class="sp-actions"><button type="button" class="danger sgV">作廢</button></div>${signHtml(d.signs)}`, true);
+      bindItemEditor();
+      $('qAdd').onclick = () => { const k = $('qBody').children.length; $('qBody').insertAdjacentHTML('beforeend', qtr({}, k)); };
+      $('mBody').querySelectorAll('.poSave').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
+        const quotes = [...$('qBody').querySelectorAll('tr')].map((tr) => ({ vendor_name: tr.querySelector('.qN').value, amount: rd(tr.querySelector('.qA').value), quote_date: tr.querySelector('.qD').value,
+          selected: tr.querySelector('.qS').checked, memo: tr.querySelector('.qM').value })).filter((x) => x.vendor_name.trim());
+        const r = await post({ op: 'pu_po', id, vendor_code: $('pofVen').value, po_date: $('pofDate').value, deliver_date: $('pofDel').value, memo: $('pofMemo').value,
+          quote_reason: $('pofQr').value, lines: readItems(), quotes, submit: b.dataset.m !== 'save', approve: b.dataset.m === 'approve' });
+        toast(`${r.po_no}：${saveMsg(r)}`); await openPO(id); refreshPu(); refreshInboxN();
+      })));
+      bindSign('PO', id, () => openPO(id));
+      return;
+    }
+    modal(`採購單　${d.po_no}`, `<div class="kv"><div><span>狀態</span>${tag(d.status)}</div><div><span>廠商</span>${esc(d.vendor_name)}</div><div><span>部門</span>${esc(d.dept_name)}</div>
+      <div><span>採購日</span>${rocShow(d.po_date)}</div><div><span>交貨日</span>${rocShow(d.deliver_date)}</div><div><span>金額</span><b>${num(d.amount)}</b>${d.need_level ? `（需${esc(lvl(d.need_level))}）` : ''}</div>
+      <div><span>請購單</span>${esc(d.pr_no || '')}</div>${d.quote_reason ? `<div><span>報價說明</span>${esc(d.quote_reason)}</div>` : ''}${d.memo ? `<div><span>備註</span>${esc(d.memo)}</div>` : ''}</div>
+      ${itemEditor(d.lines, 'po')}
+      ${d.quotes.length ? `<h4>報價</h4><p>${d.quotes.map((x) => `${x.selected ? '<b>✓ ' : ''}${esc(x.vendor_name)} ${num(x.amount)}${x.selected ? '</b>' : ''}`).join('　')}</p>` : ''}
+      ${d.recvs.length ? `<h4>驗收</h4><p>${d.recvs.map((r) => `<a href="#" class="poRc mono" data-id="${r.id}">${esc(r.recv_no)}</a> ${rocShow(r.recv_date)} ${num(r.amount)}${r.status === '作廢' ? '（作廢）' : ''}`).join('　')}</p>` : ''}
+      <div class="sp-actions">${signBtns('PO', d)}${['已核准', '部分驗收'].includes(d.status) ? '<button type="button" class="primary" id="poRecv">驗收…</button>' : ''}
+        ${d.status === '部分驗收' ? '<button type="button" id="poClose">結案（不再交貨）</button>' : ''}${['已核准'].includes(d.status) ? '<button type="button" class="danger sgV">作廢</button>' : ''}</div>${signHtml(d.signs)}`, true);
+    bindSign('PO', id, () => openPO(id));
+    $('mBody').querySelectorAll('.poRc').forEach((x) => x.addEventListener('click', (ev) => { ev.preventDefault(); openRecv(Number(x.dataset.id)); }));
+    if ($('poRecv')) $('poRecv').onclick = () => recvForm(d);
+    if ($('poClose')) $('poClose').onclick = (ev) => { const r = prompt('結案原因：'); if (r) busy(ev.target, async () => { await post({ op: 'pu_po_close', id, reason: r }); toast('已結案'); await openPO(id); refreshPu(); }); };
+  }
+
+  // ── 驗收 ──
+  function recvForm(po) {
+    const th = po.fa_threshold;
+    const open = po.lines.filter((l) => l.qty > l.recv_qty);
+    modal(`驗收　${po.po_no}　${po.vendor_name}`, `<div class="form"><label class="r" for="rcDate">驗收日</label><input id="rcDate" class="d7" maxlength="7" value="${roc(today)}">
+      <label class="r" for="rcBy">驗收人</label><input id="rcBy" maxlength="30" value="${esc((me && me.name) || '')}"><label class="r" for="rcMemo">備註</label><input id="rcMemo" maxlength="100"></div>
+      <div class="wrap"><table class="t ed"><thead><tr><th>品名</th><th class="n">單價</th><th class="n">未驗收</th><th style="width:80px">本次驗收</th><th>存放地點</th><th>保管人</th></tr></thead><tbody>
+      ${open.map((l) => { const fa = l.fa_category && l.price >= th; return `<tr data-id="${l.id}"><td>${esc(l.item_name)} ${esc(l.spec)}${fa ? '<br><small class="warn">單價達門檻：每件建一張財產卡片</small>' : ''}</td><td class="n">${num(l.price)}</td>
+        <td class="n">${num(l.qty - l.recv_qty)} ${esc(l.unit)}</td><td><input class="rcQ" inputmode="decimal" style="text-align:right" value="${l.qty - l.recv_qty}"></td>
+        <td>${fa ? '<input class="rcL" maxlength="40">' : '<input class="rcL" type="hidden">'}</td><td>${fa ? '<input class="rcC" maxlength="30">' : '<input class="rcC" type="hidden">'}</td></tr>`; }).join('')}</tbody></table></div>
+      <p class="hint">財產卡片的標籤號可在「固定資產」補登；資產由請款傳票入帳（借 資產科目），不另開取得傳票。</p>
+      <div class="form-actions"><button type="button" class="primary" id="rcGo">確定驗收</button></div>`, true);
+    $('rcGo').onclick = (ev) => busy(ev.target, async () => {
+      const lines = [...$('mBody').querySelectorAll('tr[data-id]')].map((tr) => ({ po_line_id: Number(tr.dataset.id), qty: rd(tr.querySelector('.rcQ').value), location: tr.querySelector('.rcL').value, custodian: tr.querySelector('.rcC').value }));
+      const r = await post({ op: 'pu_recv', po_id: po.id, recv_date: $('rcDate').value, receiver: $('rcBy').value, memo: $('rcMemo').value, lines });
+      toast(`驗收 ${r.recv_no} 完成${r.assets ? `，已建立 ${r.assets} 張財產卡片` : ''}`); await openRecv(r.id); refreshPu();
+    });
+  }
+  async function openRecv(id) {
+    const r = await get('pu_recv', { id });
+    modal(`驗收單　${r.recv_no}`, `<div class="kv"><div><span>狀態</span>${tag(r.status)}</div><div><span>採購單</span>${esc(r.po_no)}</div><div><span>廠商</span>${esc(r.vendor_name)}</div>
+      <div><span>驗收日</span>${rocShow(r.recv_date)}</div><div><span>驗收人</span>${esc(r.receiver)}</div>${r.memo ? `<div><span>備註</span>${esc(r.memo)}</div>` : ''}</div>
+      <div class="wrap"><table class="t"><thead><tr><th>品名</th><th class="n">數量</th><th class="n">金額</th><th>財產卡片</th><th>請款單</th></tr></thead><tbody>
+      ${r.lines.map((l) => `<tr><td>${esc(l.item_name)} ${esc(l.spec)}</td><td class="n">${num(l.qty)} ${esc(l.unit)}</td><td class="n money">${num(l.amount)}</td>
+        <td class="mono">${l.assets.map((a) => esc(a.asset_no)).join('<br>')}</td><td class="mono">${esc(l.ap_no || '')}</td></tr>`).join('')}</tbody></table></div>
+      <div class="sp-actions">${r.status === '有效' && !r.lines.some((l) => l.ap_no) ? '<button type="button" class="danger" id="rcVoid">作廢驗收</button>' : ''}</div>`, true);
+    if ($('rcVoid')) $('rcVoid').onclick = (ev) => { const x = prompt('作廢驗收（財產卡片一併作廢）。原因：'); if (x) busy(ev.target, async () => { await post({ op: 'pu_recv_void', id, reason: x }); toast('已作廢'); await openRecv(id); refreshPu(); }); };
+  }
+  async function puRecvs() {
+    const [pos, ub] = await Promise.all([get('pu_pos', { status: '待驗收' }), get('pu_unbilled')]);
+    $('puView').innerHTML = `<h3 class="sec">待驗收的採購單</h3>${pos.length ? poTable(pos, '驗收…') : empty('沒有待驗收的採購單')}
+      <h3 class="sec">已驗收、尚未請款 <small class="hint">月底若金額重大，請以人工傳票估列應付費用</small></h3>
+      ${ub.length ? `<div class="wrap"><table class="t"><thead><tr><th>驗收單</th><th>驗收日</th><th>採購單</th><th>廠商</th><th>品名</th><th class="n">數量</th><th class="n">金額</th><th>財產</th></tr></thead><tbody>
+        ${ub.map((u) => `<tr><td class="mono"><a href="#" class="ubRc" data-no="${esc(u.recv_no)}">${esc(u.recv_no)}</a></td><td>${rocShow(u.recv_date)}</td><td class="mono">${esc(u.po_no)}</td><td>${esc(u.vendor_name)}</td>
+          <td>${esc(u.item_name)}</td><td class="n">${num(u.qty)}</td><td class="n money">${num(u.amount)}</td><td>${u.fa_ids.length ? `${u.fa_ids.length} 件` : ''}</td></tr>`).join('')}</tbody></table></div>` : empty('沒有')}`;
+    $('puView').querySelectorAll('.poGo').forEach((b) => b.addEventListener('click', () => get('pu_po', { id: Number(b.dataset.id) }).then(recvForm).catch((e) => toast(e.message, true))));
+  }
+
+  // ── 請款 ──
+  async function puAPs() {
+    $('puView').innerHTML = `<h3 class="sec">請款單（應付帳款） <small class="hint">依驗收請款，或房租、水電、郵電、顧問費等直接請款</small></h3>
+      <div class="bar"><label>狀態 <select id="apSt"><option value="">全部</option><option>草稿</option><option>簽核中</option><option>已核准</option><option>退回</option><option>已付款</option><option>作廢</option></select></label>
+      <label>廠商 <select id="apVen">${venOpts('').replace('— 選廠商 —', '全部')}</select></label><label>關鍵字 <input id="apKw" style="width:140px"></label>
+      <button type="button" id="btnApQ">查詢</button><button type="button" id="btnApNew" class="primary">新增請款…</button></div><div id="apOut"></div>`;
+    const load = async () => {
+      const rows = await get('pu_aps', { status: $('apSt').value, vendor: $('apVen').value, kw: $('apKw').value.trim() });
+      $('apOut').innerHTML = rows.length ? apTable(rows) : empty('查無請款單');
+      $('apOut').querySelectorAll('.apGo').forEach((b) => b.addEventListener('click', () => openAP(Number(b.dataset.id)).catch((e) => toast(e.message, true))));
+    };
+    $('btnApQ').onclick = (e) => busy(e.target, load);
+    $('apSt').onchange = $('apVen').onchange = () => load().catch((e) => toast(e.message, true));
+    $('btnApNew').onclick = () => apForm(null).catch((e) => toast(e.message, true));
+    await load();
+  }
+  const apTable = (rows, pick) => `<div class="wrap"><table class="t"><thead><tr>${pick ? '<th><input type="checkbox" id="payAll"></th>' : ''}<th>請款單號</th><th>立帳日</th><th>廠商</th><th>發票</th><th>到期日</th>
+    <th class="n">金額</th><th class="n">代扣</th><th class="n">實付</th><th>狀態</th><th>傳票</th><th></th></tr></thead><tbody>
+    ${rows.map((r) => `<tr${r.status === '作廢' ? ' class="muted"' : ''}>${pick ? `<td><input type="checkbox" class="payPick" value="${r.id}"${r.has_account ? '' : ' disabled title="廠商沒有匯款帳戶"'}></td>` : ''}
+      <td class="mono">${esc(r.ap_no)}</td><td>${rocShow(r.ap_date)}</td><td>${esc(r.vendor_name)}${r.has_account === false ? '<br><small class="warn">無匯款帳戶</small>' : ''}</td><td>${esc(r.inv_no)}</td>
+      <td${pick && r.due_date <= today ? ' class="warn"' : ''}>${rocShow(r.due_date)}</td><td class="n money">${num(r.amount)}</td><td class="n">${nz(r.wht + r.nhi)}</td><td class="n money">${num(r.net)}</td>
+      <td>${tag(r.status)}</td><td class="mono">${esc(r.voucher_no || '')}</td><td><button class="small apGo" data-id="${r.id}">開啟</button></td></tr>`).join('')}</tbody></table></div>`;
+  async function apForm(d) {
+    const vc0 = d ? d.vendor_code : '';
+    modal(d ? `修改請款單　${d.ap_no}` : '新增請款單', `${d && d.status === '退回' ? '<p class="warn">已退回，請依簽核意見修改後重新送簽。</p>' : ''}<div class="form">
+      <label class="r" for="apfVen">廠商</label><select id="apfVen">${venOpts(vc0)}</select>
+      <label class="r" for="apfDept">部門</label><select id="apfDept">${deptOpts(d ? d.dept_code : (puM.me && puM.me.dept_code) || '')}</select>
+      <label class="r" for="apfDate">立帳日</label><input id="apfDate" class="d7" maxlength="7" value="${roc(d ? d.ap_date : today)}">
+      <label class="r" for="apfInv">發票／收據號碼</label><input id="apfInv" maxlength="20" value="${esc(d ? d.inv_no : '')}">
+      <label class="r" for="apfInvD">發票日</label><input id="apfInvD" class="d7" maxlength="7" value="${d && d.inv_date ? roc(d.inv_date) : ''}">
+      <label class="r" for="apfDue">付款到期日</label><input id="apfDue" class="d7" maxlength="7" value="${d ? roc(d.due_date) : ''}" placeholder="空白＝發票日＋付款天數">
+      <label class="r apfInc" for="apfInc">所得類別</label><select id="apfInc" class="apfInc">${incOpts(d ? d.income_type : '')}</select>
+      <label class="r" for="apfMemo">備註</label><input id="apfMemo" maxlength="100" value="${esc(d ? d.memo : '')}"></div>
+      <h4>已驗收未請款 <small class="hint">勾選加入請款（金額可依發票調整）</small></h4><div id="apfUb"></div>
+      <h4>請款明細</h4><div class="wrap"><table class="t ed"><thead><tr><th>來源</th><th>類別</th><th>說明</th><th>費用部門</th><th style="width:110px">金額（含稅）</th><th></th></tr></thead><tbody id="alBody"></tbody></table></div>
+      <div class="bar"><button type="button" class="small" id="alAdd">加一列（直接請款）</button><span class="puTotal" id="alTot" style="margin-left:auto"></span></div>
+      <p class="hint">個人（律師、會計師、房東等）付款時代扣所得稅 ${Math.round(((puM.params.find((p) => p.key === 'wht_rate') || {}).value || 0) * 100)}%，執行業務、稿費、租金單次達 ${num((puM.params.find((p) => p.key === 'nhi_min') || {}).value)} 元另扣補充保費。</p>
+      ${saveBtns('apSave')}${d ? `<div class="sp-actions"><button type="button" class="danger sgV">作廢</button></div>${signHtml(d.signs)}` : ''}`, true);
+    const alRow = (l) => `<tr data-rl="${l.recv_line_id || ''}"><td>${l.recv_line_id ? `<small>驗收</small><br><span class="mono">${esc(l.src || '')}</span>` : '<small>直接</small>'}</td>
+      <td>${l.recv_line_id ? `${esc(l.cat_name || l.item_cat)}<input type="hidden" class="alC" value="${esc(l.item_cat)}">` : `<select class="alC">${catOpts(l.item_cat)}</select>`}</td>
+      <td><input class="alD" maxlength="100" value="${esc(l.description || '')}"></td><td><select class="alDp"><option value="">（同表頭）</option>${deptOpts(l.dept_code || '')}</select></td>
+      <td><input class="alA" inputmode="numeric" style="text-align:right" value="${l.amount ?? ''}"></td><td><button type="button" class="small alDel">刪</button></td></tr>`;
+    const body = $('alBody');
+    const recalc = () => { const t = [...body.querySelectorAll('.alA')].reduce((s, x) => s + (Number(rd(x.value)) || 0), 0); $('alTot').textContent = `合計 ${num(t)} 元`; };
+    const incShow = () => { const v = puVen.find((x) => x.code === $('apfVen').value); document.querySelectorAll('.apfInc').forEach((x) => x.classList.toggle('hidden', !(v && v.kind === '個人'))); if (v && v.kind === '個人' && !d) $('apfInc').value = v.income_type || ''; };
+    let ub = [];
+    const loadUb = async () => {
+      const vc = $('apfVen').value;
+      ub = vc ? await get('pu_unbilled', { vendor: vc }) : [];
+      const inBody = new Set([...body.querySelectorAll('tr')].map((tr) => tr.dataset.rl).filter(Boolean));
+      $('apfUb').innerHTML = ub.length ? `<div class="wrap"><table class="t"><thead><tr><th></th><th>驗收單</th><th>驗收日</th><th>採購單</th><th>品名</th><th class="n">金額</th></tr></thead><tbody>
+        ${ub.map((u, i) => `<tr><td><input type="checkbox" class="ubPick" data-i="${i}"${inBody.has(String(u.recv_line_id)) ? ' checked disabled' : ''}></td><td class="mono">${esc(u.recv_no)}</td><td>${rocShow(u.recv_date)}</td><td class="mono">${esc(u.po_no)}</td>
+          <td>${esc(u.item_name)}${u.fa_ids.length ? `（財產 ${u.fa_ids.length} 件）` : ''}</td><td class="n">${num(u.amount)}</td></tr>`).join('')}</tbody></table></div>` : empty(vc ? '這家廠商沒有待請款的驗收' : '請先選廠商');
+      $('apfUb').querySelectorAll('.ubPick').forEach((c) => c.addEventListener('change', () => {
+        const u = ub[Number(c.dataset.i)];
+        if (c.checked) { body.insertAdjacentHTML('beforeend', alRow({ recv_line_id: u.recv_line_id, src: u.recv_no, item_cat: u.item_cat, cat_name: u.cat_name, description: `${u.item_name}（${u.recv_no}）`, dept_code: u.dept_code, amount: u.amount })); c.disabled = true; recalc(); }
+      }));
+    };
+    if (d) d.lines.forEach((l) => body.insertAdjacentHTML('beforeend', alRow({ ...l, src: l.recv_line_id ? '驗收' : '' })));
+    body.addEventListener('input', recalc);
+    body.addEventListener('click', (e) => { if (e.target.classList.contains('alDel')) { e.target.closest('tr').remove(); recalc(); loadUb(); } });
+    $('alAdd').onclick = () => { body.insertAdjacentHTML('beforeend', alRow({})); recalc(); };
+    $('apfVen').onchange = () => { incShow(); body.querySelectorAll('tr[data-rl]:not([data-rl=""])').forEach((tr) => tr.remove()); recalc(); loadUb().catch((e) => toast(e.message, true)); };
+    incShow(); recalc(); await loadUb();
+    $('mBody').querySelectorAll('.apSave').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
+      const lines = [...body.querySelectorAll('tr')].map((tr) => ({ recv_line_id: tr.dataset.rl ? Number(tr.dataset.rl) : null, item_cat: tr.querySelector('.alC').value, description: tr.querySelector('.alD').value,
+        dept_code: tr.querySelector('.alDp').value, amount: rd(tr.querySelector('.alA').value) }));
+      const r = await post({ op: 'pu_ap', id: d ? d.id : null, vendor_code: $('apfVen').value, dept_code: $('apfDept').value, ap_date: $('apfDate').value, inv_no: $('apfInv').value,
+        inv_date: $('apfInvD').value, due_date: $('apfDue').value, income_type: $('apfInc').value, memo: $('apfMemo').value, lines, submit: b.dataset.m !== 'save', approve: b.dataset.m === 'approve' });
+      toast(`${r.ap_no}：${saveMsg(r)}${r.wht || r.nhi ? `；代扣所得稅 ${num(r.wht)}、補充保費 ${num(r.nhi)}，實付 ${num(r.net)}` : ''}`); await openAP(r.id); refreshPu(); refreshInboxN();
+    })));
+    if (d) bindSign('AP', d.id, () => openAP(d.id));
+  }
+  async function openAP(id) {
+    const d = await get('pu_ap', { id });
+    if (['草稿', '退回'].includes(d.status)) return apForm(d);
+    modal(`請款單　${d.ap_no}`, `<div class="kv"><div><span>狀態</span>${tag(d.status)}</div><div><span>廠商</span>${esc(d.vendor_name)}${d.vendor_kind === '個人' ? '（個人）' : ''}</div><div><span>部門</span>${esc(d.dept_name)}</div>
+      <div><span>立帳日</span>${rocShow(d.ap_date)}</div><div><span>發票</span>${esc(d.inv_no)} ${rocShow(d.inv_date)}</div><div><span>到期日</span>${rocShow(d.due_date)}</div>
+      <div><span>金額</span><b>${num(d.amount)}</b>${d.need_level ? `（需${esc(lvl(d.need_level))}）` : ''}</div>
+      ${d.income_type ? `<div><span>所得類別</span>${esc(d.income_type)} ${esc(puM.income[d.income_type] || '')}</div><div><span>代扣所得稅</span>${num(d.wht)}</div><div><span>補充保費</span>${num(d.nhi)}</div>` : ''}
+      <div><span>實付</span><b>${num(d.net)}</b></div><div><span>立帳傳票</span>${d.voucher_no ? `<a href="#" class="apV mono">${esc(d.voucher_no)}</a>` : '待開立（核准後在「傳票開立」）'}</div>
+      ${d.pay_no ? `<div><span>付款</span>${esc(d.pay_no)} ${rocShow(d.pay_date)}</div>` : ''}${d.memo ? `<div><span>備註</span>${esc(d.memo)}</div>` : ''}</div>
+      <div class="wrap"><table class="t"><thead><tr><th>#</th><th>說明</th><th>類別</th><th>科目</th><th>部門</th><th class="n">金額</th></tr></thead><tbody>
+      ${d.lines.map((l) => `<tr><td>${l.line_no}</td><td>${esc(l.description)}${l.fa_ids.length ? `<br><small>財產 ${l.fa_ids.length} 件</small>` : ''}</td><td>${esc(l.cat_name)}</td><td>${esc(l.account_code)} ${esc(l.account_name)}</td><td>${esc(l.dept_name)}</td><td class="n money">${num(l.amount)}</td></tr>`).join('')}</tbody></table></div>
+      <div class="sp-actions">${signBtns('AP', d)}${d.status === '已核准' && !d.voucher_no ? '<button type="button" class="danger sgV">作廢</button>' : ''}</div>${signHtml(d.signs)}`, true);
+    bindSign('AP', id, () => openAP(id));
+    const v = $('mBody').querySelector('.apV'); if (v) v.onclick = (ev) => { ev.preventDefault(); openVoucher(d.voucher_no); };
+  }
+
+  // ── 付款 ──
+  async function puPays() {
+    $('puView').innerHTML = `<h3 class="sec">待付款 <small class="hint">已核准的請款單；以匯款為主，勾選後登錄付款（每家廠商一筆銀存支出）</small></h3>
+      <div class="bar"><label>到期日至 <input id="pyDue" class="d7" maxlength="7" style="width:80px" placeholder="全部"></label><button type="button" id="btnPyQ">查詢</button>
+      <label>付款日 <input id="pyDate" class="d7" maxlength="7" value="${roc(today)}" style="width:80px"></label><label>付款帳戶 <select id="pyBank">${bankOpts()}</select></label>
+      <button type="button" id="btnPyGo" class="primary">登錄付款</button><span id="pySum" class="hint"></span></div><div id="pyOut"></div>
+      <h3 class="sec">付款紀錄</h3><div id="pyHist"></div>`;
+    let rows = [];
+    const sum = () => { const ids = [...document.querySelectorAll('.payPick:checked')].map((x) => Number(x.value)); const t = rows.filter((r) => ids.includes(r.id)).reduce((s, r) => s + r.net, 0); $('pySum').textContent = ids.length ? `已選 ${ids.length} 筆、實付 ${num(t)} 元` : ''; return ids; };
+    const load = async () => {
+      rows = await get('pu_aps', { status: '待付款', due_to: $('pyDue').value });
+      $('pyOut').innerHTML = rows.length ? apTable(rows, true) : empty('沒有待付款的請款單');
+      $('pyOut').addEventListener('change', (e) => { if (e.target.id === 'payAll') document.querySelectorAll('.payPick:not(:disabled)').forEach((x) => { x.checked = e.target.checked; }); sum(); });
+      $('pyOut').querySelectorAll('.apGo').forEach((b) => b.addEventListener('click', () => openAP(Number(b.dataset.id)).catch((e) => toast(e.message, true))));
+      const h = await get('pu_pays');
+      $('pyHist').innerHTML = h.length ? `<div class="wrap"><table class="t"><thead><tr><th>付款單號</th><th>付款日</th><th>帳戶</th><th class="n">筆數</th><th class="n">實付</th><th>狀態</th><th>傳票</th><th></th></tr></thead><tbody>
+        ${h.map((p) => `<tr${p.status === '取消' ? ' class="muted"' : ''}><td class="mono">${esc(p.pay_no)}</td><td>${rocShow(p.pay_date)}</td><td>${esc(p.bank_code)} ${esc(p.bank_name)}</td><td class="n">${p.cnt}</td>
+          <td class="n money">${num(p.amount)}</td><td>${tag(p.status)}</td><td class="mono">${esc(p.voucher_no || '')}</td><td><button class="small pyGo" data-id="${p.id}">匯款明細</button></td></tr>`).join('')}</tbody></table></div>` : '';
+      $('pyHist').querySelectorAll('.pyGo').forEach((b) => b.addEventListener('click', () => openPay(Number(b.dataset.id)).catch((e) => toast(e.message, true))));
+    };
+    $('btnPyQ').onclick = (e) => busy(e.target, load);
+    $('btnPyGo').onclick = (e) => busy(e.target, async () => {
+      const ids = sum(); if (!ids.length) throw new Error('請勾選要付款的請款單');
+      if (!confirm(`登錄付款 ${ids.length} 筆？（請確認已實際匯出）`)) return;
+      const r = await post({ op: 'pu_pay', ap_ids: ids, pay_date: $('pyDate').value, bank_code: $('pyBank').value });
+      toast(`付款 ${r.pay_no}：${r.vendors} 家、${num(r.amount)} 元；付款傳票在「傳票開立」開立`); await load(); openPay(r.id);
+    });
+    await load();
+  }
+  async function openPay(id) {
+    const p = await get('pu_payinfo', { id });
+    modal(`付款　${p.pay_no}`, `<div class="kv"><div><span>付款日</span>${rocShow(p.pay_date)}</div><div><span>帳戶</span>${esc(p.bank_code)} ${esc(p.bank_name)}</div><div><span>實付合計</span><b>${num(p.amount)}</b></div>
+      <div><span>狀態</span>${tag(p.status)}</div><div><span>傳票</span>${esc(p.voucher_no || '待開立')}</div></div>
+      <h4>匯款清單</h4><div class="wrap"><table class="t"><thead><tr><th>廠商</th><th>受款銀行</th><th>帳號</th><th>戶名</th><th class="n">匯款金額</th><th>請款單</th></tr></thead><tbody>
+      ${p.remit.map((r) => `<tr><td>${esc(r.vendor_name)}</td><td class="mono">${esc(r.bank)}</td><td class="mono">${esc(r.account)}</td><td>${esc(r.account_name)}</td><td class="n money">${num(r.net)}</td><td class="mono">${esc(r.aps.join('、'))}</td></tr>`).join('')}</tbody></table></div>
+      <h4>請款明細</h4><div class="wrap"><table class="t"><thead><tr><th>請款單</th><th>廠商</th><th>發票</th><th class="n">金額</th><th class="n">代扣所得稅</th><th class="n">補充保費</th><th class="n">實付</th></tr></thead><tbody>
+      ${p.aps.map((a) => `<tr><td class="mono">${esc(a.ap_no)}</td><td>${esc(a.vendor_name)}</td><td>${esc(a.inv_no)}</td><td class="n">${num(a.amount)}</td><td class="n">${nz(a.wht)}</td><td class="n">${nz(a.nhi)}</td><td class="n money">${num(a.net)}</td></tr>`).join('')}</tbody></table></div>
+      <div class="sp-actions"><button type="button" id="pyCsv">匯出匯款檔（CSV，含完整帳號）</button>${p.status === '有效' && !p.voucher_no ? '<button type="button" class="danger" id="pyCancel">取消付款</button>' : ''}</div>`, true);
+    $('pyCsv').onclick = (ev) => busy(ev.target, async () => {
+      const f = await get('pu_payinfo', { id, full: '1' });
+      csv(`匯款_${f.pay_no}.csv`, [['受款銀行代碼', '受款帳號', '戶名', '金額', '附言'], ...f.remit.map((r) => [r.bank, r.account, r.account_name, r.net, `${f.pay_no} ${r.aps.join(',')}`.slice(0, 40)])]);
+    });
+    if ($('pyCancel')) $('pyCancel').onclick = (ev) => { if (confirm('取消這筆付款？請款單回到待付款，銀存支出一併刪除。')) busy(ev.target, async () => { await post({ op: 'pu_pay_cancel', id }); toast('已取消付款'); $('modal').classList.add('hidden'); refreshPu(); }); };
+  }
+
+  // ── 報表 ──
+  async function puRpt() {
+    const y = Number(today.slice(0, 4)) - 1911;
+    $('puView').innerHTML = `<h3 class="sec">應付帳款明細與帳齡</h3><div class="bar"><label>截至 <input id="agDate" class="d7" maxlength="7" value="${roc(today)}" style="width:80px"></label><button type="button" id="btnAg">產生</button><button type="button" id="btnAgCsv">匯出 CSV</button></div><div id="agOut"></div>
+      <h3 class="sec">扣繳明細 <small class="hint">依付款日；年度結束後據以申報扣繳憑單（身分證字號在廠商資料）</small></h3><div class="bar"><label>年度 <input id="whY" maxlength="3" value="${y}" style="width:60px"></label><button type="button" id="btnWh">產生</button><button type="button" id="btnWhCsv">匯出 CSV</button></div><div id="whOut"></div>
+      <h3 class="sec">部門費用表 <small class="hint">已過帳傳票的費用科目（6101～6999）依部門；未分部門的費用列在「未分部門」</small></h3>
+      <div class="bar"><label>期間 <input id="deFrom" class="d7" maxlength="7" value="${roc(today.slice(0, 5) + '01-01')}" style="width:80px"></label><label>至 <input id="deTo" class="d7" maxlength="7" value="${roc(today)}" style="width:80px"></label>
+      <button type="button" id="btnDe">產生</button><button type="button" id="btnDePrint">列印</button><button type="button" id="btnDeCsv">匯出 CSV</button></div><div id="deOut"></div>`;
+    let ag = null; let wh = null; let de = null;
+    $('btnAg').onclick = (e) => busy(e.target, async () => {
+      ag = await get('pu_aging', { as_of: $('agDate').value });
+      const by = {}; ag.rows.forEach((r) => { by[r.bucket] = (by[r.bucket] || 0) + r.amount; });
+      $('agOut').innerHTML = `<div class="summary">${['未到期', '逾期 1～30 天', '逾期 31～60 天', '逾期 60 天以上'].map((k) => `<div class="card"><small>${k}</small><b>${num(by[k] || 0)}</b></div>`).join('')}
+        <div class="card"><small>總帳 2113（已過帳）</small><b>${num(ag.gl)}</b><small>${ag.gl === ag.booked ? '<span class="ok">與已立帳明細相符</span>' : `<span class="bad">已立帳明細 ${num(ag.booked)}</span>`}</small></div></div>
+        ${ag.rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>廠商</th><th>請款單</th><th>立帳日</th><th>發票</th><th>到期日</th><th class="n">逾期天數</th><th class="n">金額</th><th>立帳傳票</th></tr></thead><tbody>
+        ${ag.rows.map((r) => `<tr><td>${esc(r.vendor_name)}</td><td class="mono">${esc(r.ap_no)}</td><td>${rocShow(r.ap_date)}</td><td>${esc(r.inv_no)}</td><td>${rocShow(r.due_date)}</td><td class="n${r.over_days > 0 ? ' warn' : ''}">${r.over_days > 0 ? r.over_days : ''}</td>
+          <td class="n money">${num(r.amount)}</td><td class="mono">${esc(r.voucher_no || '待開立')}</td></tr>`).join('')}</tbody></table></div>` : empty('沒有未付的應付帳款')}`;
+    });
+    $('btnAgCsv').onclick = () => (ag ? csv(`應付帳款_${roc(ag.as_of)}.csv`, [['廠商代號', '廠商', '請款單', '立帳日', '發票', '到期日', '逾期天數', '金額', '立帳傳票'], ...ag.rows.map((r) => [r.vendor_code, r.vendor_name, r.ap_no, roc(r.ap_date), r.inv_no, roc(r.due_date), r.over_days, r.amount, r.voucher_no])]) : toast('請先產生報表', true));
+    $('btnWh').onclick = (e) => busy(e.target, async () => {
+      wh = await get('pu_wht', { year: Number($('whY').value) + 1911 });
+      $('whOut').innerHTML = wh.rows.length ? `<div class="wrap"><table class="t"><thead><tr><th>所得類別</th><th>所得人</th><th>證號</th><th class="n">次數</th><th class="n">給付總額</th><th class="n">扣繳稅額</th><th class="n">補充保費</th></tr></thead><tbody>
+        ${wh.rows.map((r) => `<tr><td>${esc(r.income_type)} ${esc(r.income_label)}</td><td>${esc(r.vendor_name)}</td><td class="mono">${esc(r.tax_id)}</td><td class="n">${r.cnt}</td><td class="n money">${num(r.amount)}</td><td class="n">${num(r.wht)}</td><td class="n">${num(r.nhi)}</td></tr>`).join('')}
+        <tr class="tot"><td colspan="4">合計</td>${['amount', 'wht', 'nhi'].map((k) => `<td class="n">${num(wh.rows.reduce((s, r) => s + r[k], 0))}</td>`).join('')}</tr></tbody></table></div>` : empty('這個年度沒有扣繳');
+    });
+    $('btnWhCsv').onclick = () => (wh ? csv(`扣繳明細_${wh.year}.csv`, [['所得類別', '所得人代號', '所得人', '次數', '給付總額', '扣繳稅額', '補充保費'], ...wh.rows.map((r) => [r.income_type, r.vendor_code, r.vendor_name, r.cnt, r.amount, r.wht, r.nhi])]) : toast('請先產生報表', true));
+    const deHtml = () => {
+      const depts = [...new Set(de.rows.map((r) => r.dept_code))].sort();
+      const accts = [...new Map(de.rows.map((r) => [r.account_code, r.account_name])).entries()];
+      const cell = (a, dp) => (de.rows.find((r) => r.account_code === a && r.dept_code === dp) || {}).amount || 0;
+      return `<h2 style="margin:4px 0">藍天產險　部門費用表　${rocShow(de.from)}～${rocShow(de.to)}</h2><div class="wrap"><table class="t"><thead><tr><th>科目</th>${depts.map((dp) => `<th class="n">${esc(dp ? deptName(dp) : '未分部門')}</th>`).join('')}<th class="n">合計</th></tr></thead><tbody>
+        ${accts.map(([a, nm]) => `<tr><td>${esc(a)} ${esc(nm)}</td>${depts.map((dp) => `<td class="n">${nz(cell(a, dp))}</td>`).join('')}<td class="n money">${num(depts.reduce((s, dp) => s + cell(a, dp), 0))}</td></tr>`).join('')}
+        <tr class="tot"><td>合計</td>${depts.map((dp) => `<td class="n">${num(accts.reduce((s, [a]) => s + cell(a, dp), 0))}</td>`).join('')}<td class="n">${num(de.rows.reduce((s, r) => s + r.amount, 0))}</td></tr></tbody></table></div>`;
+    };
+    $('btnDe').onclick = (e) => busy(e.target, async () => { de = await get('pu_deptexp', { from: $('deFrom').value, to: $('deTo').value }); $('deOut').innerHTML = de.rows.length ? deHtml() : empty('期間內沒有已過帳的費用'); });
+    $('btnDePrint').onclick = () => (de ? printHtml('部門費用表', deHtml()) : toast('請先產生報表', true));
+    $('btnDeCsv').onclick = () => (de ? csv(`部門費用_${roc(de.from)}_${roc(de.to)}.csv`, [['科目', '科目名稱', '部門代號', '部門', '金額'], ...de.rows.map((r) => [r.account_code, r.account_name, r.dept_code, r.dept_name || '未分部門', r.amount])]) : toast('請先產生報表', true));
+  }
+
+  // ── 廠商 ──
+  async function puVendors() {
+    puVen = await get('pu_vendors', { all: '1' });
+    $('puView').innerHTML = `<h3 class="sec">廠商資料</h3><div class="bar"><button type="button" class="primary" id="vnNew">新增廠商…</button></div>
+      ${puVen.length ? `<div class="wrap"><table class="t"><thead><tr><th>代號</th><th>名稱</th><th>類別</th><th>統編／證號</th><th>聯絡人</th><th>電話</th><th>受款銀行／帳號</th><th class="n">付款天數</th><th>狀態</th><th></th></tr></thead><tbody>
+      ${puVen.map((v, i) => `<tr${v.active ? '' : ' class="muted"'}><td class="mono">${esc(v.code)}</td><td>${esc(v.name)}</td><td>${esc(v.kind)}${v.income_type ? `<br><small>${esc(v.income_type)} ${esc(puM.income[v.income_type] || '')}</small>` : ''}</td>
+        <td class="mono">${esc(v.tax_id_masked)}</td><td>${esc(v.contact)}</td><td>${esc(v.phone)}</td><td class="mono">${esc(v.bank_code)} ${esc(v.bank_account_masked)}</td><td class="n">${v.pay_days ?? '預設'}</td>
+        <td>${v.active ? '使用中' : '停用'}</td><td><button class="small vnGo" data-i="${i}">修改</button></td></tr>`).join('')}</tbody></table></div>` : empty('尚無廠商')}`;
+    $('vnNew').onclick = () => vendorForm(null);
+    $('puView').querySelectorAll('.vnGo').forEach((b) => b.addEventListener('click', () => vendorForm(puVen[Number(b.dataset.i)])));
+  }
+  function vendorForm(v) {
+    modal(v ? `廠商　${v.code}` : '新增廠商', `<div class="form">
+      <label class="r" for="vnName">名稱</label><input id="vnName" maxlength="60" value="${esc(v ? v.name : '')}">
+      <label class="r">類別</label><div class="radios"><label><input type="radio" name="vnKind" value="公司"${!v || v.kind === '公司' ? ' checked' : ''}> 公司行號（開發票）</label><label><input type="radio" name="vnKind" value="個人"${v && v.kind === '個人' ? ' checked' : ''}> 個人（需代扣）</label></div>
+      <label class="r" for="vnTax">統編／身分證字號</label><input id="vnTax" maxlength="10" placeholder="${v ? `目前 ${esc(v.tax_id_masked)}，空白＝不變` : ''}">
+      <label class="r vnI" for="vnInc">預設所得類別</label><select id="vnInc" class="vnI">${incOpts(v ? v.income_type : '')}</select>
+      <label class="r" for="vnCt">聯絡人</label><input id="vnCt" maxlength="30" value="${esc(v ? v.contact : '')}">
+      <label class="r" for="vnPh">電話</label><input id="vnPh" maxlength="20" value="${esc(v ? v.phone : '')}">
+      <label class="r" for="vnEm">Email</label><input id="vnEm" maxlength="60" value="${esc(v ? v.email : '')}">
+      <label class="r" for="vnAd">地址</label><input id="vnAd" maxlength="100" value="${esc(v ? v.address : '')}">
+      <label class="r" for="vnBk">受款銀行代碼</label><input id="vnBk" maxlength="7" inputmode="numeric" value="${esc(v ? v.bank_code : '')}" placeholder="3～7 碼（含分行）">
+      <label class="r" for="vnAc">受款帳號</label><input id="vnAc" maxlength="16" inputmode="numeric" placeholder="${v && v.bank_account_masked ? `目前 ${esc(v.bank_account_masked)}，空白＝不變` : ''}">
+      <label class="r" for="vnAn">戶名</label><input id="vnAn" maxlength="60" value="${esc(v ? v.account_name : '')}">
+      <label class="r" for="vnPd">付款天數</label><input id="vnPd" inputmode="numeric" value="${v && v.pay_days !== null ? v.pay_days : ''}" placeholder="空白＝參數預設">
+      <label class="r" for="vnMemo">備註</label><input id="vnMemo" maxlength="100" value="${esc(v ? v.memo : '')}">
+      <label class="r" for="vnAct">使用中</label><input type="checkbox" id="vnAct"${!v || v.active ? ' checked' : ''}></div>
+      <div class="form-actions"><button type="button" class="primary" id="vnGo">儲存</button></div>`);
+    const ks = () => { const p = document.querySelector('input[name=vnKind]:checked').value === '個人'; document.querySelectorAll('.vnI').forEach((x) => x.classList.toggle('hidden', !p)); };
+    document.querySelectorAll('input[name=vnKind]').forEach((x) => x.addEventListener('change', ks)); ks();
+    $('vnGo').onclick = (ev) => busy(ev.target, async () => {
+      const r = await post({ op: 'pu_vendor', code: v ? v.code : '', keep_secret: Boolean(v), name: $('vnName').value, kind: document.querySelector('input[name=vnKind]:checked').value, tax_id: $('vnTax').value,
+        income_type: $('vnInc').value, contact: $('vnCt').value, phone: $('vnPh').value, email: $('vnEm').value, address: $('vnAd').value, bank_code: $('vnBk').value, bank_account: $('vnAc').value,
+        account_name: $('vnAn').value, pay_days: $('vnPd').value, memo: $('vnMemo').value, active: $('vnAct').checked });
+      $('modal').classList.add('hidden'); toast(`已儲存 ${r.code}`); await puVendors();
+    });
+  }
+
+  // ── 授權與基本資料 ──
+  async function puMaster() {
+    await loadPuMaster();
+    const m = puM;
+    const authTbl = (dt) => { const rows = m.auth.filter((a) => a.doc_type === dt); return `<div class="card" style="min-width:250px"><b>${DT[dt]}</b><table class="t ed" data-dt="${dt}"><thead><tr><th>金額上限（含）</th><th>核准層級</th><th></th></tr></thead><tbody>
+      ${rows.map((a) => `<tr><td><input class="auM" inputmode="numeric" style="text-align:right" value="${a.max_amount ?? ''}" placeholder="無上限"></td><td><select class="auL">${[1, 2, 3, 4].map((k) => `<option value="${k}"${k === a.level ? ' selected' : ''}>${esc(lvl(k))}</option>`).join('')}</select></td>
+        <td><button type="button" class="small auDel">刪</button></td></tr>`).join('')}</tbody></table><div class="bar" style="margin-top:6px"><button type="button" class="small auAdd">加一列</button><button type="button" class="small primary auSave">儲存</button></div></div>`; };
+    $('puView').innerHTML = `<h3 class="sec">授權分權表 <small class="hint">金額由小到大；最後一列空白＝無上限。部門主管核准本部門、處長核准本處及所屬部門、總經理與董事長不限</small></h3>
+      <div class="summary">${['PR', 'PO', 'AP'].map(authTbl).join('')}</div>
+      <h3 class="sec">授權人員</h3><div class="wrap"><table class="t"><thead><tr><th>員工代號</th><th>姓名</th><th>部門</th><th>職稱</th><th>核准層級</th><th>狀態</th><th></th></tr></thead><tbody>
+      ${m.approvers.map((a, i) => `<tr${a.active ? '' : ' class="muted"'}><td class="mono">${esc(a.emp_code)}</td><td>${esc(a.name)}</td><td>${esc(a.dept_name)}</td><td>${esc(a.title)}</td><td>${esc(lvl(a.level))}</td><td>${a.active ? '使用中' : '停用'}</td>
+        <td><button class="small apvGo" data-i="${i}">修改</button></td></tr>`).join('')}</tbody></table></div><div class="bar"><button type="button" id="apvNew">新增授權人員…</button></div>
+      <h3 class="sec">參數</h3><div class="wrap"><table class="t ed" id="pmTbl"><thead><tr><th>參數</th><th>說明</th><th style="width:140px">值</th></tr></thead><tbody>
+      ${m.params.map((p) => `<tr><td class="mono">${esc(p.key)}</td><td>${esc(p.label)}</td><td><input data-k="${esc(p.key)}" style="text-align:right" value="${p.value}"></td></tr>`).join('')}</tbody></table></div>
+      <div class="bar"><button type="button" class="primary" id="pmSave">儲存參數</button><span class="hint">比率請輸入小數（0.1＝10%）</span></div>
+      <h3 class="sec">品項類別 <small class="hint">指定資產類別的品項，單價達資本化門檻時驗收自動建財產卡片，未達門檻列費用科目</small></h3>
+      <div class="wrap"><table class="t ed"><thead><tr><th>代號</th><th>名稱</th><th>費用科目</th><th>資產類別</th><th>使用</th><th></th></tr></thead><tbody>
+      ${[...m.cats, {}].map((c) => `<tr><td><input class="icC" maxlength="6" style="width:70px" value="${esc(c.code || '')}"${c.code ? ' disabled' : ''}></td><td><input class="icN" maxlength="30" value="${esc(c.name || '')}"></td>
+        <td><input class="icE" maxlength="10" style="width:70px" value="${esc(c.exp_code || '')}"> <small>${esc(c.exp_name || '')}</small></td>
+        <td><select class="icF"><option value="">（費用類）</option>${m.fa_cats.map((f) => `<option value="${esc(f.code)}"${f.code === c.fa_category ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</select></td>
+        <td><input type="checkbox" class="icA"${c.active === false ? '' : ' checked'}></td><td><button type="button" class="small primary icSave">儲存</button></td></tr>`).join('')}</tbody></table></div>
+      <h3 class="sec">部門 <small class="hint">依組織圖；費用依部門入帳</small></h3>
+      <div class="wrap"><table class="t ed"><thead><tr><th>代號</th><th>名稱</th><th>上層</th><th>層級</th><th>排序</th><th>使用</th><th></th></tr></thead><tbody>
+      ${[...m.depts, {}].map((d) => `<tr><td><input class="dpC" maxlength="8" style="width:70px" value="${esc(d.code || '')}"${d.code ? ' disabled' : ''}></td><td><input class="dpN" maxlength="30" value="${esc(d.name || '')}"></td>
+        <td><select class="dpP"><option value="">（無）</option>${m.depts.map((x) => `<option value="${esc(x.code)}"${x.code === d.parent_code ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></td>
+        <td><select class="dpK">${['室', '處', '部', '中心'].map((k) => `<option${k === (d.kind || '部') ? ' selected' : ''}>${k}</option>`).join('')}</select></td><td><input class="dpS" style="width:50px" value="${d.sort ?? ''}"></td>
+        <td><input type="checkbox" class="dpA"${d.active === false ? '' : ' checked'}></td><td><button type="button" class="small primary dpSave">儲存</button></td></tr>`).join('')}</tbody></table></div>`;
+    const V = $('puView');
+    V.querySelectorAll('table[data-dt]').forEach((tb) => {
+      const card = tb.closest('.card');
+      card.querySelector('.auAdd').onclick = () => tb.tBodies[0].insertAdjacentHTML('beforeend', `<tr><td><input class="auM" inputmode="numeric" style="text-align:right" placeholder="無上限"></td><td><select class="auL">${[1, 2, 3, 4].map((k) => `<option value="${k}">${esc(lvl(k))}</option>`).join('')}</select></td><td><button type="button" class="small auDel">刪</button></td></tr>`);
+      tb.addEventListener('click', (e) => { if (e.target.classList.contains('auDel')) e.target.closest('tr').remove(); });
+      card.querySelector('.auSave').onclick = (ev) => busy(ev.target, async () => {
+        const rows = [...tb.tBodies[0].rows].map((tr) => ({ max_amount: rd(tr.querySelector('.auM').value) || null, level: tr.querySelector('.auL').value }));
+        await post({ op: 'pu_auth', doc_type: tb.dataset.dt, rows }); toast(`${DT[tb.dataset.dt]}授權表已儲存`); await puMaster();
+      });
+    });
+    const apvForm = (a) => askForm(a ? `授權人員　${a.emp_code}` : '新增授權人員', [{ id: 'code', label: '員工代號', value: a ? a.emp_code : '' }, { id: 'name', label: '姓名', value: a ? a.name : '' },
+      { id: 'dept', label: '部門代號', value: a ? a.dept_code : '' }, { id: 'title', label: '職稱', value: a ? a.title : '' }, { id: 'level', label: '核准層級（1 部門主管、2 處長、3 總經理、4 董事長）', value: a ? a.level : '1' },
+      { id: 'act', label: '使用中（Y／N）', value: !a || a.active ? 'Y' : 'N' }],
+    async (v) => { await post({ op: 'pu_approver', emp_code: v.code, name: v.name, dept_code: v.dept.trim().toUpperCase(), title: v.title, level: v.level, active: !/^n/i.test(v.act.trim()) }); toast('已儲存'); await puMaster(); },
+    `部門代號：${m.depts.map((d) => `${d.code} ${d.name}`).join('、')}`);
+    $('apvNew').onclick = () => apvForm(null);
+    V.querySelectorAll('.apvGo').forEach((b) => b.addEventListener('click', () => apvForm(m.approvers[Number(b.dataset.i)])));
+    $('pmSave').onclick = (ev) => busy(ev.target, async () => { const values = Object.fromEntries([...$('pmTbl').querySelectorAll('input[data-k]')].map((x) => [x.dataset.k, x.value])); await post({ op: 'pu_params', values }); toast('參數已儲存'); await loadPuMaster(); });
+    V.querySelectorAll('.icSave').forEach((b) => b.addEventListener('click', () => { const tr = b.closest('tr'); busy(b, async () => {
+      await post({ op: 'pu_itemcat', code: tr.querySelector('.icC').value, name: tr.querySelector('.icN').value, exp_code: tr.querySelector('.icE').value, fa_category: tr.querySelector('.icF').value, active: tr.querySelector('.icA').checked });
+      toast('已儲存'); await puMaster(); }); }));
+    V.querySelectorAll('.dpSave').forEach((b) => b.addEventListener('click', () => { const tr = b.closest('tr'); busy(b, async () => {
+      await post({ op: 'pu_dept', code: tr.querySelector('.dpC').value, name: tr.querySelector('.dpN').value, parent_code: tr.querySelector('.dpP').value, kind: tr.querySelector('.dpK').value, sort: tr.querySelector('.dpS').value, active: tr.querySelector('.dpA').checked });
+      toast('已儲存'); await puMaster(); }); }));
+  }
 
   // ═════════ 登入（由產險系統選單帶 ?sso= 進入） ═════════
   async function boot() {

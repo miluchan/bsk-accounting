@@ -168,3 +168,19 @@ table.recon tr.item td { color: #555; font-size: 13px; padding-left: 28px; }
 .tag.已出售, .tag.已報廢 { background: #eee; color: #666; }
 .tag.盤點中 { background: #fff3cd; color: #7a5b00; }
 .tag.已完成 { background: #dcefdc; color: var(--ok); }
+
+/* 庶務採購 */
+.subnav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 14px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.subnav button { border-radius: 16px; padding: 4px 14px; }
+.subnav button.on { background: var(--maroon); color: #fff; border-color: var(--maroon); }
+.subnav button b { color: inherit; }
+.subnav .hint { margin-left: auto; }
+.tag.簽核中 { background: #fff3cd; color: #7a5b00; }
+.tag.已核准 { background: #dcefdc; color: var(--ok); }
+.tag.退回 { background: #fbe0de; color: var(--bad); }
+.tag.作廢, .tag.取消 { background: #eee; color: #888; text-decoration: line-through; }
+.tag.已轉採購, .tag.部分驗收 { background: #e3e7f7; color: #34408a; }
+.tag.已驗收, .tag.結案, .tag.有效 { background: #e8d9d8; color: var(--maroon); }
+table.ed input, table.ed select { width: 100%; min-width: 60px; }
+table.ed td { padding: 3px 4px; }
+.puTotal { text-align: right; margin: 6px 0; font-weight: 700; }

@@ -230,6 +230,8 @@ const VTYPES = {
   FAACQ: { kind: '轉帳傳票', label: '資產取得' },
   FADEPR: { kind: '轉帳傳票', label: '提列折舊' },
   FADISP: { kind: '轉帳傳票', label: '資產處分' },
+  APBILL: { kind: '轉帳傳票', label: '應付立帳' },
+  APPAY: { kind: '支出傳票', label: '廠商付款' },
   REVERSAL: { kind: '轉帳傳票', label: '沖正' },
 };
 

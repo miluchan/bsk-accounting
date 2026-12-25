@@ -60,12 +60,13 @@ const S = require('./suspense')({ tx, q, DbError, assertOpen, closedSet, taipeiT
 const B = require('./bank')({ tx, q, DbError, assertOpen, closedSet, taipeiToday, roc, periodOf, trimRow, S, POSTED, subledger });
 const N = require('./notes')({ tx, q, DbError, assertOpen, taipeiToday, roc, periodOf, trimRow, S });
 const FA = require('./assets')({ tx, q, DbError, assertOpen, taipeiToday, roc, periodOf, trimRow, POSTED });
-const VORDER = { ISSUE: 0, SUSPIN: 1, RECEIPT: 2, SMATCH: 3, CSETTLE: 4, SREFUND: 5, CLAIM: 6, PAYMENT: 7, COMMIT: 8, CPAY: 9, REFUND: 10, BANKADJ: 11, NPISSUE: 12, NRCLR: 13, NRBNC: 14, NPCLR: 15, FAACQ: 16, FADISP: 17, FADEPR: 18 };
+const PU = require('./purchase')({ tx, q, DbError, assertOpen, taipeiToday, roc, trimRow, POSTED, FA });
+const VORDER = { ISSUE: 0, SUSPIN: 1, RECEIPT: 2, SMATCH: 3, CSETTLE: 4, SREFUND: 5, CLAIM: 6, PAYMENT: 7, COMMIT: 8, CPAY: 9, REFUND: 10, BANKADJ: 11, NPISSUE: 12, NRCLR: 13, NRBNC: 14, NPCLR: 15, FAACQ: 16, FADISP: 17, FADEPR: 18, APBILL: 19, APPAY: 20 };
 /** 組全部傳票：業務帳款＋暫收 */
 function buildAll(p, gl) {
   const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows, p.paymentRows, p);
   const name = (code) => (gl.accounts.find((x) => x.code.trim() === code) || {}).name || code;
-  for (const v of [...S.build(p.susp, gl), ...B.build(p.bankAdj), ...N.build(p.notes, gl), ...FA.build(p.fa)]) {
+  for (const v of [...S.build(p.susp, gl), ...B.build(p.bankAdj), ...N.build(p.notes, gl), ...FA.build(p.fa), ...PU.build(p.pu)]) {
     v.lines = v.lines.map((l, i) => ({ line_no: i + 1, ...l, account_name: String(name(l.account_code)).trim() }));
     v.totalDr = v.lines.reduce((t, l) => t + l.dr, 0);
     v.totalCr = v.lines.reduce((t, l) => t + l.cr, 0);
@@ -178,7 +179,8 @@ async function pendingSources(client, from, to) {
   const bankAdj = await B.pending(client, from, to);
   const notes = await N.pending(client, from, to);
   const fa = await FA.pending(client, from, to);
-  return { issueRows, receiptRows, claimRows, paymentRows, commitRows, cpayRows, refundRows, susp, bankAdj, notes, fa };
+  const pu = await PU.pending(client, from, to);
+  return { issueRows, receiptRows, claimRows, paymentRows, commitRows, cpayRows, refundRows, susp, bankAdj, notes, fa, pu };
 }
 
 /**
@@ -225,9 +227,9 @@ async function createVouchers(from, to, user) {
         [v.voucher_no, v.vdate, v.vtype, v.vkind, v.summary, v.totalDr, v.totalCr, v.ledgerIds.length, user || '']);
       for (const l of v.lines) {
         await client.query(
-          `INSERT INTO gl_voucher_line (voucher_no, line_no, account_code, dr, cr, ipolicy1, memo)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [v.voucher_no, l.line_no, l.account_code, l.dr, l.cr, l.ipolicy1, String(l.memo).slice(0, 100)]);
+          `INSERT INTO gl_voucher_line (voucher_no, line_no, account_code, dr, cr, ipolicy1, memo, dept_code)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [v.voucher_no, l.line_no, l.account_code, l.dr, l.cr, l.ipolicy1, String(l.memo).slice(0, 100), l.dept_code || '']);
       }
       await client.query(
         'INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no) SELECT unnest($1::bigint[]), $2, $3',
@@ -241,6 +243,8 @@ async function createVouchers(from, to, user) {
         await N.writeback(client, v);
       } else if (FA.VTYPES[v.vtype]) {
         await FA.writeback(client, v);
+      } else if (PU.VTYPES[v.vtype]) {
+        await PU.writeback(client, v);
       } else if (v.vtype === 'PAYMENT') {
         await client.query('UPDATE claim_pay SET voucher_no = $1 WHERE id = ANY($2::bigint[])', [v.voucher_no, v.ledgerIds]);
         await N.writeback(client, v);
@@ -359,6 +363,7 @@ async function releaseSources(client, no) {
   await S.release(client, no);
   await N.release(client, no);
   await FA.release(client, no);
+  await PU.release(client, no);
   const srcCol = (await client.query(
     "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'ao_bank_txn' AND column_name = 'src_type') AS ok")).rows[0].ok;
   const own = srcCol ? " OR src_type <> ''" : '';
@@ -463,10 +468,10 @@ async function closeChecks(client, period) {
   const { rows: [u] } = await client.query(`SELECT count(*)::int AS n FROM gl_voucher WHERE status = '已開立' AND vdate >= $1 AND vdate < $2`, [start, end]);
   add('hard', 'unposted', '傳票全部過帳', !u.n, u.n ? `${period} 還有 ${u.n} 張傳票未過帳` : '', 'vouchers');
   const p = await pendingSources(client, start, lastDay);
-  const sp = S.pendingCount(p.susp) + p.bankAdj.length + N.pendingCount(p.notes) + FA.pendingCount(p.fa);
+  const sp = S.pendingCount(p.susp) + p.bankAdj.length + N.pendingCount(p.notes) + FA.pendingCount(p.fa) + PU.pendingCount(p.pu);
   const pending = p.issueRows.length + p.receiptRows.length + p.claimRows.length + p.paymentRows.length + p.commitRows.length + p.cpayRows.length + p.refundRows.length + sp;
   add('hard', 'sources', '業務帳款全部開立傳票', !pending, pending ? `${period} 還有 ${pending} 筆帳款未開立傳票（出單 ${p.issueRows.length}、收費 ${p.receiptRows.length}、理賠 ${p.claimRows.length}、`
-    + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}${sp ? `、暫收／銀存／票據／資產 ${sp}` : ''}）` : '', 'create');
+    + `理賠付款 ${p.paymentRows.length}、佣金 ${p.commitRows.length}、佣金付款 ${p.cpayRows.length}、退保費 ${p.refundRows.length}${sp ? `、暫收／銀存／票據／資產／採購 ${sp}` : ''}）` : '', 'create');
   if ((await reserveReady(client)).run) {
     const run = await reserveRunOf(client, period);
     const same = run ? reserveSame(run, await reserveCompute(client, period)) : false;
@@ -497,6 +502,7 @@ async function closeChecks(client, period) {
   for (const w of await S.closeWarnings(client, lastDay, daysBefore)) add('warn', w.key, w.title, w.ok, w.detail, w.tab);
   for (const w of await N.closeWarnings(client, lastDay)) add('warn', w.key, w.title, w.ok, w.detail, w.tab);
   for (const w of await FA.closeWarnings(client, lastDay.slice(0, 7))) add('warn', w.key, w.title, w.ok, w.detail, w.tab);
+  for (const w of await PU.closeWarnings(client, lastDay)) add('warn', w.key, w.title, w.ok, w.detail, w.tab);
   const aged = async (kind, days, label) => {
     const sl = await subledger(kind, lastDay, client);
     const over = sl.items.filter((x) => x.balance > 0 && x.age_days > days);
@@ -2345,7 +2351,7 @@ async function financialStatements(period) {
 }
 
 module.exports = {
-  DbError, getPool, taipeiToday, periodOf, glLines, susp: S, bank: B, notes: N, fa: FA,
+  DbError, getPool, taipeiToday, periodOf, glLines, susp: S, bank: B, notes: N, fa: FA, pu: PU,
   previewVouchers, createVouchers, listVouchers, getVoucher, postVouchers, voidVoucher, reverseVoucher,
   listPeriods, closePeriod, trialBalance, subledger,
   listLedger, getLedger, listSuspense, listBankTxn, listClaims,

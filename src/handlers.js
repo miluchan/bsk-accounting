@@ -222,6 +222,7 @@ const handlers = {
     need(method, ['GET', 'POST']);
     const user = requireUser(headers);
     if (method === 'POST') {
+      if (/^pu_/.test(String(body.op || ''))) return ok(await db.pu.post(body, user));
       switch (body.op) {
         case 'create': {
           const [from, to] = range(body);
@@ -553,6 +554,7 @@ const handlers = {
           throw new HttpError(400, '不支援的動作');
       }
     }
+    if (/^pu_/.test(String(query.op || ''))) return ok(await db.pu.get(query, user));
     switch (query.op) {
       case 'preview': {
         const [from, to] = range(query);

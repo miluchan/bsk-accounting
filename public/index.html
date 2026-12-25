@@ -22,6 +22,7 @@
   <button role="tab" data-tab="bank">銀存管理</button>
   <button role="tab" data-tab="notes">票據管理</button>
   <button role="tab" data-tab="fa">固定資產</button>
+  <button role="tab" data-tab="pu">庶務採購</button>
   <button role="tab" data-tab="pay">理賠付款</button>
   <button role="tab" data-tab="refund">退保費</button>
   <button role="tab" data-tab="comm">佣金</button>
@@ -205,6 +206,18 @@
     <h3 class="sec">支票簿 <small class="hint">登錄後，開票的票號需在支票簿內、不可重複；填錯撕毀的空白支票請登錄作廢</small></h3>
     <div class="bar"><button type="button" id="btnCbNew">新增支票簿…</button><button type="button" id="btnCbVoid">作廢空白支票…</button></div>
     <div id="cbOut"></div>
+  </section>
+
+  <!-- 庶務採購 -->
+  <section id="tab-pu" class="panel hidden">
+    <div class="subnav" id="puNav">
+      <button type="button" data-v="inbox" class="on">待我簽核 <b id="puInboxN"></b></button>
+      <button type="button" data-v="pr">請購</button><button type="button" data-v="po">採購</button><button type="button" data-v="recv">驗收</button>
+      <button type="button" data-v="ap">請款</button><button type="button" data-v="pay">付款</button><button type="button" data-v="rpt">報表</button>
+      <button type="button" data-v="vendor">廠商</button><button type="button" data-v="master">授權與基本資料</button>
+      <span id="puMe" class="hint"></span>
+    </div>
+    <div id="puView"></div>
   </section>
 
   <!-- 固定資產 -->
